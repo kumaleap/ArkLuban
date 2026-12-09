@@ -4,6 +4,7 @@ import { util } from '@kit.ArkTS';
 import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { afterEach, beforeEach, describe, expect, it } from '@ohos/hypium';
 import { Luban, LubanUtils } from '../../../../Index';
+import { DecodedPixelBudget, ReleaseDecodedPixels } from '../../../main/ets/luban/DecodedPixelBudget';
 
 async function writeFixture(path: string, bytes: ArrayBuffer): Promise<void> {
   const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
@@ -17,9 +18,14 @@ async function writeFixture(path: string, bytes: ArrayBuffer): Promise<void> {
 }
 
 async function createFixture(format: string, red: number = 255): Promise<ArrayBuffer> {
-  const colors = new Uint8Array([red, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255]);
-  const pixelMap = await image.createPixelMap(colors.buffer, {
-    size: { width: 2, height: 2 },
+  const pixels = new ArrayBuffer(16);
+  new Uint8Array(pixels).set([red, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255]);
+  return await packPixels(format, pixels, { width: 2, height: 2 });
+}
+
+async function packPixels(format: string, pixels: ArrayBuffer, size: image.Size): Promise<ArrayBuffer> {
+  const pixelMap = await image.createPixelMap(pixels, {
+    size: size,
     srcPixelFormat: image.PixelMapFormat.RGBA_8888,
     pixelFormat: image.PixelMapFormat.RGBA_8888,
     alphaType: image.AlphaType.UNPREMUL
@@ -145,6 +151,34 @@ export default function abilityTest(): void {
       directory = await fileIo.mkdtemp(`${context.tempDir}/luban_test_XXXXXX`);
     });
 
+    it('limitsCombinedDecodedBytesAndLetsSmallerDecodesUseSpareCapacity', 0, async () => {
+      const budget = new DecodedPixelBudget(10);
+      const releaseLarge = await budget.reserve(8);
+      let oversizedStarted = false;
+      const oversized = budget.reserve(12).then((release: ReleaseDecodedPixels): ReleaseDecodedPixels => {
+        oversizedStarted = true;
+        return release;
+      });
+      const releaseSmall = await budget.reserve(2);
+      expect(oversizedStarted).assertFalse();
+      releaseSmall();
+      await Promise.resolve();
+      expect(oversizedStarted).assertFalse();
+
+      releaseLarge();
+      const releaseOversized = await oversized;
+      let lastStarted = false;
+      const last = budget.reserve(4).then((release: ReleaseDecodedPixels): ReleaseDecodedPixels => {
+        lastStarted = true;
+        return release;
+      });
+      await Promise.resolve();
+      expect(lastStarted).assertFalse();
+      releaseOversized();
+      const releaseLast = await last;
+      releaseLast();
+    });
+
     afterEach(async () => {
       if (directory !== '') {
         await fileIo.rmdir(directory);
@@ -208,7 +242,37 @@ export default function abilityTest(): void {
 
       expect(result.success).assertTrue();
       expect(result.compressedSize).assertEqual(withTrailer.byteLength);
+      expect(result.copyReason).assertEqual('belowPixelThreshold');
+      expect(result.originalWidth).assertEqual(2);
+      expect(result.originalHeight).assertEqual(2);
+      expect(result.outputWidth).assertEqual(2);
+      expect(result.outputHeight).assertEqual(2);
+      expect(result.originalMimeType).assertEqual('image/jpeg');
+      expect(result.outputMimeType).assertEqual('image/jpeg');
       expect(await matchesFixture(output, withTrailer)).assertTrue();
+
+      const skipped = await Luban.compress(source, `${directory}/below-size-threshold.jpg`);
+      expect(skipped.copyReason).assertEqual('belowSizeThreshold');
+    });
+
+    it('reportsActualOutputDimensionsAndMimeForBufferedEncoding', 0, async () => {
+      const width = 801;
+      const height = 1001;
+      const pixels = new ArrayBuffer(width * height * 4);
+      new Uint8Array(pixels).fill(255);
+      const png = await packPixels('image/png', pixels, { width: width, height: height });
+      const sourcePath = `${directory}/odd-size.png`;
+      await writeFixture(sourcePath, padPngWithAncillaryChunk(png));
+      const result = await Luban.compress(sourcePath, `${directory}/compressed.jpg`, { ignoreBy: 0 });
+
+      expect(result.success).assertTrue();
+      expect(result.copyReason === undefined).assertTrue();
+      expect(result.originalWidth).assertEqual(801);
+      expect(result.originalHeight).assertEqual(1001);
+      expect(result.outputWidth).assertEqual(800);
+      expect(result.outputHeight).assertEqual(1000);
+      expect(result.originalMimeType).assertEqual('image/png');
+      expect(result.outputMimeType).assertEqual('image/jpeg');
     });
 
     it('keepsTheActualSuffixAndReplacesTheEntireTarget', 0, async () => {
@@ -245,6 +309,10 @@ export default function abilityTest(): void {
       expect(encoded.success).assertTrue();
       expect(encoded.filePath).assertEqual(encodedPath);
       expect(encoded.originalSize).assertEqual(padded.byteLength);
+      expect(encoded.outputWidth).assertEqual(1440);
+      expect(encoded.outputHeight).assertEqual(4608);
+      expect(encoded.outputMimeType).assertEqual('image/png');
+      expect(encoded.copyReason === undefined).assertTrue();
       const candidateSize = (await fileIo.stat(encodedPath)).size;
       expect(encoded.compressedSize).assertEqual(candidateSize);
       // Same raster and encoder settings, with an input size above and below the candidate size.
@@ -257,6 +325,10 @@ export default function abilityTest(): void {
       expect(fallback[0].filePath).assertEqual(fallbackPath);
       expect(fallback[0].originalSize).assertEqual(compact.byteLength);
       expect(fallback[0].compressedSize).assertEqual(compact.byteLength);
+      expect(fallback[0].copyReason).assertEqual('encodedNotSmaller');
+      expect(fallback[0].outputWidth).assertEqual(1440);
+      expect(fallback[0].outputHeight).assertEqual(4608);
+      expect(fallback[0].outputMimeType).assertEqual('image/png');
       expect(await matchesFixture(fallbackPath, compact)).assertTrue();
       expect((await fileIo.listFile(directory)).some((name: string) => name.startsWith('.luban-'))).assertFalse();
     });

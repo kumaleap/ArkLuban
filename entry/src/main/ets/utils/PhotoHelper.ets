@@ -2,7 +2,12 @@ import { common } from '@kit.AbilityKit';
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { DemoCache } from './DemoCache';
+
+export interface CapturedPhoto {
+  path: string;
+  directory: string;
+}
 
 /**
  * 照片选择工具类
@@ -11,7 +16,6 @@ import { BusinessError } from '@kit.BasicServicesKit';
 export class PhotoHelper {
   // 默认最大选择数量
   private static readonly PHOTO_DEFAULT_SELECT_NUMBER = 9;
-  private static readonly captures: Map<string, string> = new Map<string, string>();
 
   /**
    * 通过选择模式拉起photoPicker界面，用户可以选择一个或多个图片/视频。
@@ -64,9 +68,10 @@ export class PhotoHelper {
   /**
    * 使用系统相机拍照，返回应用缓存中的源图路径。
    */
-  static async takePhoto(context: common.UIAbilityContext): Promise<string | null> {
-    const directory = await fileIo.mkdtemp(`${context.cacheDir}/luban-capture-XXXXXX`);
+  static async takePhoto(context: common.UIAbilityContext, cache: DemoCache): Promise<CapturedPhoto | null> {
+    const directory = await cache.createCaptureDirectory();
     const path = `${directory}/capture.jpg`;
+    let captured = false;
     try {
       const target = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE);
       await fileIo.close(target);
@@ -83,29 +88,15 @@ export class PhotoHelper {
         !result.resultUri || (await fileIo.stat(path)).size === 0) {
         throw new Error('相机没有返回可读取的照片');
       }
-      PhotoHelper.captures.set(path, directory);
-      return path;
+      captured = true;
+      return { path: path, directory: directory };
     } finally {
-      if (!PhotoHelper.captures.has(path)) {
-        await PhotoHelper.removeCaptureDirectory(directory);
-      }
-    }
-  }
-
-  static async releaseCapture(path: string): Promise<void> {
-    const directory = PhotoHelper.captures.get(path);
-    if (directory !== undefined) {
-      PhotoHelper.captures.delete(path);
-      await PhotoHelper.removeCaptureDirectory(directory);
-    }
-  }
-
-  private static async removeCaptureDirectory(directory: string): Promise<void> {
-    try {
-      await fileIo.rmdir(directory);
-    } catch (error) {
-      if ((error as BusinessError).code !== 13900002) {
-        console.warn('清理拍照测试文件失败', error);
+      if (!captured) {
+        try {
+          await cache.removeCapture(directory);
+        } catch (error) {
+          console.warn('清理拍照测试文件失败', error);
+        }
       }
     }
   }

@@ -20,6 +20,7 @@ export {
 export {
   CompressionPredicate,
   CompressConfig,
+  CompressCopyReason,
   CompressResult,
   CompressSettledResult,
   CompressionTarget,

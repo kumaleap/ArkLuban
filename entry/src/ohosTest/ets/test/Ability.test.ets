@@ -1,35 +1,56 @@
-import { hilog } from '@kit.PerformanceAnalysisKit';
-import { describe, beforeAll, beforeEach, afterEach, afterAll, it, expect } from '@ohos/hypium';
+import { fileIo } from '@kit.CoreFileKit';
+import { abilityDelegatorRegistry } from '@kit.TestKit';
+import { describe, expect, it } from '@ohos/hypium';
+import { DemoCache } from '../../../main/ets/utils/DemoCache';
 
-export default function abilityTest() {
-  describe('ActsAbilityTest', () => {
-    // Defines a test suite. Two parameters are supported: test suite name and test suite function.
-    beforeAll(() => {
-      // Presets an action, which is performed only once before all test cases of the test suite start.
-      // This API supports only one parameter: preset action function.
-    })
-    beforeEach(() => {
-      // Presets an action, which is performed before each unit test case starts.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: preset action function.
-    })
-    afterEach(() => {
-      // Presets a clear action, which is performed after each unit test case ends.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: clear action function.
-    })
-    afterAll(() => {
-      // Presets a clear action, which is performed after all test cases of the test suite end.
-      // This API supports only one parameter: clear action function.
-    })
-    it('assertContain', 0, () => {
-      // Defines a test case. This API supports three parameters: test case name, filter parameter, and test case function.
-      hilog.info(0x0000, 'testTag', '%{public}s', 'it begin');
-      let a = 'abc';
-      let b = 'b';
-      // Defines a variety of assertion methods, which are used to declare expected boolean conditions.
-      expect(a).assertContain(b);
-      expect(a).assertEqual(a);
-    })
-  })
+async function createFile(path: string): Promise<void> {
+  const file = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
+  await fileIo.close(file);
+}
+
+export default function abilityTest(): void {
+  describe('DemoCache', () => {
+    it('cleans only owned and inactive cache directories', 0, async () => {
+      const context = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
+      const root = await fileIo.mkdtemp(`${context.tempDir}/demo-cache-test-XXXXXX`);
+      const cache = new DemoCache(root);
+      try {
+        const output = `${cache.directory}/result.jpg`;
+        const captureDirectory = await cache.createCaptureDirectory();
+        const capture = `${captureDirectory}/capture.jpg`;
+        await createFile(output);
+        await createFile(capture);
+
+        const stale = [`${root}/luban-demo-Stale1`, `${root}/luban-capture-Old123`, `${root}/luban_demo`];
+        for (const directory of stale) {
+          await fileIo.mkdir(directory);
+          await createFile(`${directory}/fixture.jpg`);
+        }
+        const unrelated = `${root}/capture-Other1`;
+        const original = `${unrelated}/original.jpg`;
+        await fileIo.mkdir(unrelated);
+        await createFile(original);
+
+        expect(await DemoCache.clearInactive(root)).assertEqual(stale.length);
+        for (const directory of stale) {
+          expect(await fileIo.access(directory)).assertFalse();
+        }
+        expect(await fileIo.access(output)).assertTrue();
+        expect(await fileIo.access(capture)).assertTrue();
+
+        await cache.removeCapture(unrelated);
+        expect(await fileIo.access(original)).assertTrue();
+        await cache.removeCapture(captureDirectory);
+        expect(await fileIo.access(capture)).assertFalse();
+        expect(await fileIo.access(output)).assertTrue();
+
+        expect(await cache.clear()).assertTrue();
+        expect(await fileIo.access(output)).assertFalse();
+        expect(await fileIo.access(original)).assertTrue();
+      } finally {
+        await cache.clear();
+        await fileIo.rmdir(root);
+      }
+    });
+  });
 }

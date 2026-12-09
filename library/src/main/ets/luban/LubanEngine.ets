@@ -1,20 +1,24 @@
 import { image } from '@kit.ImageKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { CompressFormat, CompressResult, CompressionTarget } from './LubanTypes';
+import { CompressCopyReason, CompressFormat, CompressResult, CompressionTarget } from './LubanTypes';
 import { LubanUtils } from './LubanUtils';
 import { LogUtil } from './LogUtil';
 import { CompressionCalculator } from './CompressionCalculator';
 import { Compressor } from './Compressor';
 import { ImageLoader } from './ImageLoader';
 import { EncodedOutput, LubanBatchOutputs, LubanOutput, OutputSource } from './LubanOutput';
+import { DecodedPixelBudget, ReleaseDecodedPixels } from './DecodedPixelBudget';
 
 interface CompressionInput {
   file: fileIo.File;
   stat: fileIo.Stat;
   source: image.ImageSource;
   target: CompressionTarget;
+  originalDimensions: image.Size;
   mimeType: string;
+  copyReason?: CompressCopyReason;
   pixelMap?: image.PixelMap;
+  releaseDecodedPixels?: ReleaseDecodedPixels;
 }
 
 export class LubanEngine {
@@ -41,9 +45,10 @@ export class LubanEngine {
       }
 
       let originalInode: bigint | undefined;
+      const decodedBudget = batch instanceof LubanBatchOutputs ? batch.decodedPixelBudget : undefined;
       const sourceFile = await fileIo.open(sourcePath, fileIo.OpenMode.READ_ONLY);
       try {
-        input = await LubanEngine.readInput(sourceFile, ignoreBy, sourceIsUri, (inode: bigint): void => {
+        input = await LubanEngine.readInput(sourceFile, ignoreBy, decodedBudget, sourceIsUri, (inode: bigint): void => {
           originalInode = inode;
         });
       } catch (error) {
@@ -53,7 +58,7 @@ export class LubanEngine {
         try {
           tempPath = await LubanUtils.createTempCopy(sourcePath);
           const tempFile = await fileIo.open(tempPath, fileIo.OpenMode.READ_ONLY);
-          input = await LubanEngine.readInput(tempFile, ignoreBy);
+          input = await LubanEngine.readInput(tempFile, ignoreBy, decodedBudget);
         } catch (fallbackError) {
           LogUtil.warn(LubanEngine.TAG, '读取 URI 临时副本失败', fallbackError);
           throw error as Error;
@@ -63,6 +68,14 @@ export class LubanEngine {
       let encoded: EncodedOutput | undefined;
       const format = LubanEngine.getCompressFormat(sourcePath, focusAlpha, input.mimeType);
       const pixelMap = input.pixelMap;
+      let decodedDimensions: image.Size | undefined;
+      if (pixelMap !== undefined) {
+        try {
+          decodedDimensions = pixelMap.getImageInfoSync().size;
+        } catch (error) {
+          LogUtil.warn(LubanEngine.TAG, '无法读取输出位图的像素尺寸', error);
+        }
+      }
       if (pixelMap !== undefined && format === CompressFormat.PNG && Compressor.shouldPackPngToFile(pixelMap)) {
         const decodedInput = input;
         encoded = async (fd: number): Promise<void> => {
@@ -101,12 +114,23 @@ export class LubanEngine {
         isJpeg: sourceExtension === 'jpg' || sourceExtension === 'jpeg'
       };
       const compressedSize = await LubanOutput.save(filePath, outputSource, encoded, batch);
+      // Both encoders publish their candidate only when it is smaller than the original.
+      const copied = compressedSize === input.stat.size;
+      const outputDimensions = copied ? input.originalDimensions : decodedDimensions;
+      const originalMimeType = input.mimeType || undefined;
       return {
         success: true,
         sourcePath: sourcePath,
         filePath: filePath,
         originalSize: input.stat.size,
-        compressedSize: compressedSize
+        compressedSize: compressedSize,
+        originalWidth: input.originalDimensions.width,
+        originalHeight: input.originalDimensions.height,
+        outputWidth: outputDimensions?.width,
+        outputHeight: outputDimensions?.height,
+        originalMimeType: originalMimeType,
+        outputMimeType: copied ? originalMimeType : format,
+        copyReason: copied ? input.copyReason ?? 'encodedNotSmaller' : undefined
       };
     } catch (error) {
       const failure = error as Error;
@@ -126,10 +150,12 @@ export class LubanEngine {
   private static async readInput(
     file: fileIo.File,
     ignoreBy: number,
+    decodedBudget?: DecodedPixelBudget,
     isUri: boolean = false,
     recordInode?: (inode: bigint) => void
   ): Promise<CompressionInput> {
     let source: image.ImageSource | undefined;
+    let releaseDecodedPixels: ReleaseDecodedPixels | undefined;
     try {
       const fd = file.fd;
       const stat = await fileIo.stat(fd);
@@ -152,11 +178,38 @@ export class LubanEngine {
       }
 
       const threshold = Number.isFinite(ignoreBy) ? Math.max(0, ignoreBy) : 100;
-      const needsCompression = stat.size >= threshold * 1024 && target.width * target.height >= 320000;
-      const pixelMap = needsCompression ? (await ImageLoader.load(source, target, info)).pixelMap : undefined;
-      return { file: file, stat: stat, source: source, target: target, mimeType: info.mimeType || '', pixelMap: pixelMap };
+      const targetPixels = target.width * target.height;
+      let copyReason: CompressCopyReason | undefined;
+      if (stat.size < threshold * 1024) {
+        copyReason = 'belowSizeThreshold';
+      } else if (targetPixels < 320000) {
+        copyReason = 'belowPixelThreshold';
+      }
+
+      let pixelMap: image.PixelMap | undefined;
+      if (copyReason === undefined) {
+        if (decodedBudget !== undefined) {
+          releaseDecodedPixels = await decodedBudget.reserve(targetPixels * 4);
+        }
+        pixelMap = (await ImageLoader.load(source, target, info)).pixelMap;
+      }
+      return {
+        file: file,
+        stat: stat,
+        source: source,
+        target: target,
+        originalDimensions: info.size,
+        mimeType: info.mimeType || '',
+        copyReason: copyReason,
+        pixelMap: pixelMap,
+        releaseDecodedPixels: releaseDecodedPixels
+      };
     } catch (error) {
-      await LubanEngine.closeInput(file, source);
+      try {
+        await LubanEngine.closeInput(file, source);
+      } finally {
+        releaseDecodedPixels?.();
+      }
       throw error as Error;
     }
   }
@@ -177,14 +230,17 @@ export class LubanEngine {
 
   private static async releasePixelMap(input: CompressionInput): Promise<void> {
     const pixelMap = input.pixelMap;
-    if (pixelMap === undefined) {
-      return;
-    }
+    const releaseDecodedPixels = input.releaseDecodedPixels;
     input.pixelMap = undefined;
+    input.releaseDecodedPixels = undefined;
     try {
-      await pixelMap.release();
+      if (pixelMap !== undefined) {
+        await pixelMap.release();
+      }
     } catch (error) {
       LogUtil.warn(LubanEngine.TAG, '释放 PixelMap 失败', error);
+    } finally {
+      releaseDecodedPixels?.();
     }
   }
 

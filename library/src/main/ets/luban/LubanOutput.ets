@@ -4,6 +4,7 @@ import { LogUtil } from './LogUtil';
 import { copyContents, writeAll } from './LubanFileIO';
 import { LubanUtils } from './LubanUtils';
 import { JpegCopyValidator } from './JpegCopyValidator';
+import { DecodedPixelBudget } from './DecodedPixelBudget';
 
 export interface OutputSource {
   fd: number;
@@ -19,13 +20,19 @@ export type EncodedOutput = ArrayBuffer | PngFileEncoder;
 
 export class LubanBatchOutputs {
   readonly paths: Set<string> = new Set<string>();
+  readonly decodedPixelBudget?: DecodedPixelBudget;
   private readonly sources: string[];
   private readonly maxConcurrency: number;
   private sourceInodes?: Promise<Set<bigint>>;
 
-  constructor(sources: string[], maxConcurrency: number) {
+  constructor(
+    sources: string[],
+    maxConcurrency: number,
+    decodedPixelBudget?: DecodedPixelBudget
+  ) {
     this.sources = sources;
     this.maxConcurrency = maxConcurrency;
+    this.decodedPixelBudget = decodedPixelBudget;
   }
 
   async protects(inode: bigint): Promise<boolean> {

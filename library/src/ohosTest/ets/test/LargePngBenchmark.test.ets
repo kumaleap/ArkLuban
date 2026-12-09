@@ -1,38 +1,16 @@
-import { process, util } from '@kit.ArkTS';
-import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { image } from '@kit.ImageKit';
-import { hidebug } from '@kit.PerformanceAnalysisKit';
-import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { describe, it } from '@ohos/hypium';
 import { CompressFormat, CompressionCalculator, Compressor, ImageLoader } from '../../../../Index';
 import { EncodedOutput, LubanOutput, OutputSource } from '../../../main/ets/luban/LubanOutput';
 import { createLargePngFixtures, LargePngFixture, loadLargePngFixtures } from './LargePngFixtures';
+import { BenchmarkMetrics, benchmarkWorkspace, cleanup, isBenchmarkSelected, measureWithRss, nowMs, printResult,
+  sha256 } from './BenchmarkSupport';
 
 const SUITE = 'LargePngBenchmark';
-const RESULT_PREFIX = 'ARKLUBAN_PNG_BENCHMARK ';
-const MEMORY_SAMPLE_INTERVAL_MS = 50;
+const DIRECTORY = 'arkluban-large-png-benchmark-v1';
 
 type BenchmarkMode = 'buffered' | 'direct';
-
-interface ProcRss {
-  currentKiB: number;
-  peakKiB: number;
-}
-
-interface BatchMeasurement {
-  event: string;
-  mode: BenchmarkMode;
-  fixtureCount: number;
-  elapsedMs: number;
-  pid: number;
-  memoryMethod: string;
-  baselineRssKiB: number;
-  baselinePeakRssKiB: number;
-  peakRssKiB: number;
-  sampleCount: number;
-}
 
 interface MeasuredFixture {
   fixture: LargePngFixture;
@@ -64,85 +42,6 @@ interface PrepareResult {
 
 interface CleanupResult {
   event: string;
-}
-
-function workspace(): string {
-  const context = abilityDelegatorRegistry.getAbilityDelegator().getAppContext().getApplicationContext();
-  return `${context.filesDir}/arkluban-large-png-benchmark-v1`;
-}
-
-function nowMs(): number {
-  return systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, true) / 1000000;
-}
-
-async function printResult(json: string): Promise<void> {
-  await abilityDelegatorRegistry.getAbilityDelegator().print(`${RESULT_PREFIX}${json}\n`);
-}
-
-async function cleanup(path: string): Promise<void> {
-  try {
-    await fileIo.rmdir(path);
-  } catch (error) {
-    if ((error as BusinessError).code !== 13900002) {
-      throw error as Error;
-    }
-  }
-}
-
-function readProcRss(): ProcRss | undefined {
-  try {
-    const file = fileIo.openSync('/proc/self/status', fileIo.OpenMode.READ_ONLY);
-    try {
-      const buffer = new ArrayBuffer(4096);
-      const count = fileIo.readSync(file.fd, buffer);
-      const bytes = new Uint8Array(buffer).subarray(0, count);
-      const text = util.TextDecoder.create('utf-8').decodeToString(bytes);
-      const current = text.match(/^VmRSS:\s+(\d+)\s+kB/m);
-      const peak = text.match(/^VmHWM:\s+(\d+)\s+kB/m);
-      if (current !== null && peak !== null) {
-        const currentKiB = Number(current[1]);
-        const peakKiB = Number(peak[1]);
-        if (currentKiB > 0 && peakKiB >= currentKiB) {
-          return { currentKiB: currentKiB, peakKiB: peakKiB };
-        }
-      }
-    } finally {
-      fileIo.closeSync(file);
-    }
-  } catch (error) {
-    // Some system builds disallow reading process status from the app sandbox.
-  }
-  return undefined;
-}
-
-function sampledRssKiB(): number {
-  const rss = Number(hidebug.getAppNativeMemInfo().rss);
-  if (!Number.isFinite(rss) || rss <= 0) {
-    throw new Error('Unable to sample process RSS');
-  }
-  return rss;
-}
-
-async function sha256(path: string): Promise<string> {
-  const digest = cryptoFramework.createMd('SHA256');
-  const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
-  try {
-    const buffer = new ArrayBuffer(256 * 1024);
-    const bytes = new Uint8Array(buffer);
-    let count = await fileIo.read(file.fd, buffer);
-    while (count > 0) {
-      await digest.update({ data: bytes.subarray(0, count) });
-      count = await fileIo.read(file.fd, buffer);
-    }
-    const result = await digest.digest();
-    let hex = '';
-    for (const byte of result.data) {
-      hex += byte.toString(16).padStart(2, '0');
-    }
-    return hex;
-  } finally {
-    await fileIo.close(file);
-  }
 }
 
 async function pngSize(path: string): Promise<image.Size> {
@@ -230,69 +129,20 @@ async function compressFixture(fixture: LargePngFixture, outputPath: string, mod
   }
 }
 
-async function measureBatch(
-  mode: BenchmarkMode,
-  fixtures: LargePngFixture[],
-  outputDirectory: string,
-  results: MeasuredFixture[]
-): Promise<BatchMeasurement> {
-  const procBefore = readProcRss();
-  const baselineKiB = procBefore?.currentKiB ?? sampledRssKiB();
-  let peakKiB = procBefore?.peakKiB ?? baselineKiB;
-  let samples = procBefore === undefined ? 1 : 0;
-  let timer: number | undefined;
-  if (procBefore === undefined) {
-    timer = setInterval(() => {
-      try {
-        peakKiB = Math.max(peakKiB, sampledRssKiB());
-        samples++;
-      } catch (error) {
-        // Ignore individual missing samples, but propagate a missing final reading.
-      }
-    }, MEMORY_SAMPLE_INTERVAL_MS);
-  }
-
-  const start = nowMs();
-  let elapsed = 0;
-  try {
-    for (const fixture of fixtures) {
-      const outputPath = `${outputDirectory}/${fixture.name}`;
-      const itemStart = nowMs();
-      const outputBytes = await compressFixture(fixture, outputPath, mode);
-      results.push({ fixture: fixture, outputPath: outputPath, outputBytes: outputBytes, elapsedMs: nowMs() - itemStart });
-    }
-    elapsed = nowMs() - start;
-  } finally {
-    if (timer !== undefined) {
-      clearInterval(timer);
-    }
-  }
-
-  if (procBefore !== undefined) {
-    const procAfter = readProcRss();
-    if (procAfter === undefined || procAfter.peakKiB < procBefore.peakKiB) {
-      throw new Error('Unable to read the final process RSS high-water mark');
-    }
-    peakKiB = procAfter.peakKiB;
-  } else {
-    peakKiB = Math.max(peakKiB, sampledRssKiB());
-    samples++;
-  }
-
-  return {
-    event: 'batch', mode: mode, fixtureCount: fixtures.length, elapsedMs: elapsed, pid: process.pid,
-    memoryMethod: procBefore !== undefined ? 'proc-vmhwm' : 'sampled-rss', baselineRssKiB: baselineKiB,
-    baselinePeakRssKiB: procBefore?.peakKiB ?? baselineKiB, peakRssKiB: peakKiB, sampleCount: samples
-  };
-}
-
 async function runBenchmark(mode: BenchmarkMode): Promise<void> {
-  const root = workspace();
+  const root = benchmarkWorkspace(DIRECTORY);
   const fixtures = await loadLargePngFixtures(`${root}/inputs`);
   const outputDirectory = await fileIo.mkdtemp(`${root}/outputs-XXXXXX`);
   try {
     const results: MeasuredFixture[] = [];
-    const batch = await measureBatch(mode, fixtures, outputDirectory, results);
+    const batch: BenchmarkMetrics = await measureWithRss(async (): Promise<void> => {
+      for (const fixture of fixtures) {
+        const outputPath = `${outputDirectory}/${fixture.name}`;
+        const itemStart = nowMs();
+        const outputBytes = await compressFixture(fixture, outputPath, mode);
+        results.push({ fixture: fixture, outputPath: outputPath, outputBytes: outputBytes, elapsedMs: nowMs() - itemStart });
+      }
+    });
     // Decode output metadata and verify dataset fingerprints outside both measurement windows.
     for (const result of results) {
       const fixture = result.fixture;
@@ -310,22 +160,22 @@ async function runBenchmark(mode: BenchmarkMode): Promise<void> {
       }
       await printResult(JSON.stringify(item));
     }
-    await printResult(JSON.stringify(batch));
+    await printResult(JSON.stringify({ event: 'batch', mode: mode, fixtureCount: fixtures.length,
+      elapsedMs: batch.elapsedMs, pid: batch.pid, memoryMethod: batch.memoryMethod, baselineRssKiB: batch.baselineRssKiB,
+      baselinePeakRssKiB: batch.baselinePeakRssKiB, peakRssKiB: batch.peakRssKiB, sampleCount: batch.sampleCount }));
   } finally {
     await cleanup(outputDirectory);
   }
 }
 
 export default function largePngBenchmark(): void {
-  const parameters = abilityDelegatorRegistry.getArguments().parameters;
-  const selector = parameters['-s class'] ?? parameters['class'] ?? '';
-  if (!selector.split(',').some((value: string) => value.startsWith(`${SUITE}#`))) {
+  if (!isBenchmarkSelected(SUITE)) {
     return;
   }
 
   describe(SUITE, () => {
     it('prepare', 0, async () => {
-      const root = workspace();
+      const root = benchmarkWorkspace(DIRECTORY);
       await cleanup(root);
       const inputDirectory = `${root}/inputs`;
       await LubanOutput.ensureDirectory(inputDirectory);
@@ -343,7 +193,7 @@ export default function largePngBenchmark(): void {
     });
 
     it('cleanup', 0, async () => {
-      await cleanup(workspace());
+      await cleanup(benchmarkWorkspace(DIRECTORY));
       const result: CleanupResult = { event: 'cleaned' };
       await printResult(JSON.stringify(result));
     });

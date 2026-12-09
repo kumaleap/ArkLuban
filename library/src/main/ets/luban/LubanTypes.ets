@@ -159,6 +159,9 @@ export enum CompressFormat {
   WEBP = 'image/webp'
 }
 
+/** 输出为原文件副本的原因。 */
+export type CompressCopyReason = 'belowSizeThreshold' | 'belowPixelThreshold' | 'encodedNotSmaller';
+
 /**
  * 压缩结果
  */
@@ -192,6 +195,21 @@ export interface CompressResult {
    * 压缩后文件大小
    */
   compressedSize?: number;
+
+  /** 原图文件记录的像素宽度与高度。 */
+  originalWidth?: number;
+  originalHeight?: number;
+
+  /** 实际输出文件的像素宽度与高度。 */
+  outputWidth?: number;
+  outputHeight?: number;
+
+  /** 解码器识别的源图 MIME 类型和实际输出的 MIME 类型。 */
+  originalMimeType?: string;
+  outputMimeType?: string;
+
+  /** 返回原文件副本时的原因。 */
+  copyReason?: CompressCopyReason;
 }
 
 export interface CompressSettledResult {

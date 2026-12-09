@@ -1,12 +1,12 @@
 # Luban 图片压缩库 - 鸿蒙版本
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.3-green.svg)](oh-package.json5)
+[![Version](https://img.shields.io/badge/version-1.1.0-green.svg)](library/oh-package.json5)
 
 ArkLuban 是参考 [Luban Android 版本](https://github.com/Curzibn/Luban) 和微信朋友圈压缩策略实现的 HarmonyOS ArkTS 图片压缩库。它提供链式 API、批量并发、URI 预处理、EXIF 方向处理、透明通道保留和可调 JPEG 质量，适合在上传、分享、IM、表单图片等场景中降低图片体积。
 
 <p align="center">
-  <img src="Luban.gif" alt="ArkLuban 演示" width="200" style="max-width: 100%;" />
+  <img src="Luban.gif" alt="ArkLuban 真机拍照压缩及缩放演示" width="200" style="max-width: 100%;" />
 </p>
 
 ## 目录
@@ -19,6 +19,7 @@ ArkLuban 是参考 [Luban Android 版本](https://github.com/Curzibn/Luban) 和�
 - [详细 API](#详细-api)
 - [高级用法](#高级用法)
 - [常见问题](#常见问题)
+- [更新日志](library/CHANGELOG.md)
 - [许可证](#许可证)
 
 ## 特性
@@ -36,8 +37,16 @@ ArkLuban 是参考 [Luban Android 版本](https://github.com/Curzibn/Luban) 和�
 
 要求 HarmonyOS 5.0.0（API 12）及以上。
 
+从 OHPM 安装已上线的版本。
+
 ```bash
 ohpm install @ark/luban
+```
+
+也可以下载 [GitHub Release 的 HAR](https://github.com/kumaleap/ArkLuban/releases/tag/v1.1.0)，把文件放到应用模块目录后安装。以下示例安装 `1.1.0`。
+
+```bash
+ohpm install ./ark-luban-1.1.0.har
 ```
 
 ## 初始化
@@ -132,6 +141,8 @@ Luban.with(['/path/to/image1.jpg', '/path/to/image2.png'])
 `CompressResult` 结构如下：
 
 ```typescript
+type CompressCopyReason = 'belowSizeThreshold' | 'belowPixelThreshold' | 'encodedNotSmaller';
+
 interface CompressResult {
   success: boolean;
   sourcePath?: string;
@@ -139,6 +150,13 @@ interface CompressResult {
   error?: Error;
   originalSize?: number;
   compressedSize?: number;
+  originalWidth?: number;
+  originalHeight?: number;
+  outputWidth?: number;
+  outputHeight?: number;
+  originalMimeType?: string;
+  outputMimeType?: string;
+  copyReason?: CompressCopyReason;
 }
 ```
 
@@ -148,6 +166,7 @@ interface CompressResult {
 - `filePath` 是成功写入的实际输出路径。库按写入的编码或识别出的原图格式确定后缀。指定 `targetPath` 或 `onRename` 后也应通过返回的路径读取输出。
 - 原图体积低于 `ignoreBy` 或计算后的目标像素数低于 32 万时，库读取图片头部的尺寸和格式后直接复制原图。原样复制 JPEG 时，会随复制检查主图结束标记，并保留标记后的附加数据。
 - 压缩后如果不比原图更小，也会复制原图作为成功结果。
+- 成功结果附带文件的像素尺寸和 MIME 类型。原样复制时，`copyReason` 标明是原图文件低于体积阈值、目标像素低于阈值，还是编码后体积未减少。
 
 ## 详细 API
 
@@ -207,6 +226,7 @@ Luban.with(paths)
 | `setQuality(quality)` | 设置 JPEG 质量，建议 `75-85` 起步 |
 | `setTargetDir(targetDir)` | 设置输出目录，默认为应用级 `filesDir/luban` |
 | `setMaxConcurrency(count)` | 设置批量压缩并发数，默认 `3` |
+| `setDecodeMemoryBudget(mebibytes)` | 可选的单批解码位图预算（MiB），传 `0` 关闭 |
 | `onStart(callback)` | 压缩开始回调 |
 | `onSuccess(callback)` | 单张图片成功回调 |
 | `onError(callback)` | 单张图片或整体流程错误回调 |
@@ -257,9 +277,9 @@ LubanUtils.calculateCompressionRatio(originalSize, compressedSize);
 
 ## 高级用法
 
-真机 Demo 支持相册单选、多选（最多 5 张）和系统相机拍照。选好照片后点击「开始压缩」。结果卡片左侧是原图，右侧是压缩后图片，各自显示文件大小。卡片顶部显示节省比例或原样输出，长按底部输出路径可复制。列表上方显示本次压缩耗时。
+真机 Demo 支持相册单选、多选（最多 5 张）和系统相机拍照。选好照片后点击「开始压缩」。结果卡片左侧是原图，右侧是压缩后图片，各自显示文件大小、尺寸和格式。卡片顶部显示节省比例或原样输出的原因，点按预览可放大查看，长按底部输出路径可复制。列表上方显示本次压缩耗时。
 
-测试透明 PNG / WebP 时，先开启「保留 PNG / WebP 透明通道」。拍照测试的原图和生成的压缩结果保存在应用缓存中，清空选择或换图时会清理这些测试文件。
+测试透明 PNG / WebP 时，先开启「保留 PNG / WebP 透明通道」，并借助棋盘格观察透明区域。「清理临时缓存」会清除 Demo 拍照和压缩生成的缓存，并在页面上显示清理结果。应用重启后会清理此前留下的 Demo 缓存。
 
 大 PNG 编码的真机耗时和峰值内存对比可通过 [A/B 测试说明](tools/README.md) 运行。
 
@@ -307,7 +327,29 @@ for (const result of results) {
 
 ### 大批量处理
 
-`setMaxConcurrency()` 控制单个批次内部并发。图片数量很多时，可以再按批切分，避免一次性创建过多任务。
+`setMaxConcurrency()` 设置单个批次的并发上限。内存紧张时可调用 `setDecodeMemoryBudget(48)`，库会按目标像素数估算位图占用，再调度多张大图的解码。预算默认关闭。图片数量很多时，可继续分批处理。
+
+例如，批量压缩透明 PNG 时可保留透明通道，并设置单批解码预算。
+
+```typescript
+import { Luban } from '@ark/luban';
+
+const pngPaths = ['/path/to/first.png', '/path/to/second.png'];
+const results = await Luban.with(pngPaths)
+  .setFocusAlpha(true)
+  .setMaxConcurrency(3)
+  .setDecodeMemoryBudget(48)
+  .getResults();
+
+for (const result of results) {
+  if (result.success) {
+    console.info(result.filePath, result.outputWidth, result.outputHeight);
+    console.info(result.outputMimeType, result.copyReason);
+  }
+}
+```
+
+预算按 MiB 计算，只用于调度同时解码的位图。较低的预算可能延长批次处理时间。传入 `0` 可关闭。
 
 ```typescript
 import { Luban, LubanUtils, CompressResult } from '@ark/luban';

@@ -31,24 +31,25 @@ export class Compressor {
     pixelMap: image.PixelMap,
     format: string,
     target: CompressionTarget,
-    fixedQuality?: number
+    fixedQuality?: number,
+    onEncode?: () => void
   ): Promise<ArrayBuffer> {
     const quality = fixedQuality !== undefined ? Compressor.normalizeQuality(fixedQuality) : undefined;
 
     if (format !== CompressFormat.JPEG) {
-      return await Compressor.packWithQuality(pixelMap, format, quality ?? Compressor.HIGH_QUALITY);
+      return await Compressor.packWithQuality(pixelMap, format, quality ?? Compressor.HIGH_QUALITY, onEncode);
     }
 
     if (quality !== undefined) {
-      return await Compressor.packWithQuality(pixelMap, format, quality);
+      return await Compressor.packWithQuality(pixelMap, format, quality, onEncode);
     }
 
     if (!target.isLongImage || target.targetSizeKb === undefined) {
-      return await Compressor.packWithQuality(pixelMap, format, Compressor.DEFAULT_JPEG_QUALITY);
+      return await Compressor.packWithQuality(pixelMap, format, Compressor.DEFAULT_JPEG_QUALITY, onEncode);
     }
 
     const targetSizeBytes = target.targetSizeKb * 1024;
-    const testResult = await Compressor.packWithQuality(pixelMap, format, Compressor.HIGH_QUALITY);
+    const testResult = await Compressor.packWithQuality(pixelMap, format, Compressor.HIGH_QUALITY, onEncode);
     if (testResult.byteLength <= targetSizeBytes) {
       return testResult;
     }
@@ -59,7 +60,7 @@ export class Compressor {
 
     while (currentLow <= currentHigh) {
       const mid = Math.floor((currentLow + currentHigh) / 2);
-      const compressed = await Compressor.packWithQuality(pixelMap, format, mid);
+      const compressed = await Compressor.packWithQuality(pixelMap, format, mid, onEncode);
       if (compressed.byteLength <= targetSizeBytes) {
         bestData = compressed;
         currentLow = mid + 1;
@@ -72,10 +73,15 @@ export class Compressor {
       return bestData;
     }
 
-    return await Compressor.packWithQuality(pixelMap, format, Compressor.LOW_QUALITY);
+    return await Compressor.packWithQuality(pixelMap, format, Compressor.LOW_QUALITY, onEncode);
   }
 
-  private static async packWithQuality(pixelMap: image.PixelMap, format: string, quality: number): Promise<ArrayBuffer> {
+  private static async packWithQuality(
+    pixelMap: image.PixelMap,
+    format: string,
+    quality: number,
+    onEncode?: () => void
+  ): Promise<ArrayBuffer> {
     return await Compressor.withPacker<ArrayBuffer>((packer: image.ImagePacker): Promise<ArrayBuffer> => {
       const packOpts: image.PackingOption = {
         format: format,
@@ -91,6 +97,7 @@ export class Compressor {
         }
       }
       // 使用 API 12 支持的编码接口。
+      onEncode?.();
       return packer.packing(pixelMap, packOpts);
     });
   }

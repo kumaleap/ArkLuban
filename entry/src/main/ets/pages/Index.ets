@@ -2,21 +2,57 @@ import { common } from '@kit.AbilityKit';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { Luban, LubanUtils } from '@ark/luban';
+import { DemoCache } from '../utils/DemoCache';
 import { PhotoHelper } from '../utils/PhotoHelper';
 
 interface SelectedImage {
   path: string;
   previewUri: string;
+  captureDirectory?: string;
+}
+
+interface ResultImage {
+  uri: string;
+  size: number;
+  width?: number;
+  height?: number;
+  mimeType?: string;
 }
 
 interface CompressInfo {
   sourceName: string;
-  originalPreview: string;
-  compressedPreview: string;
+  original: ResultImage;
+  compressed: ResultImage;
   compressedPath: string;
-  originalSize: number;
-  compressedSize: number;
   compressionRatio: number;
+  copyLabel: string;
+}
+
+@Component
+struct Checkerboard {
+  private context: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+
+  build() {
+    Canvas(this.context)
+      .width('100%')
+      .height('100%')
+      .onReady(() => this.paint())
+      .onAreaChange(() => this.paint())
+  }
+
+  private paint(): void {
+    const cell = 10;
+    const width = this.context.width;
+    const height = this.context.height;
+    this.context.fillStyle = '#F8FAFC';
+    this.context.fillRect(0, 0, width, height);
+    this.context.fillStyle = '#DCE5EF';
+    for (let row = 0; row * cell < height; row++) {
+      for (let x = (row % 2) * cell; x < width; x += 2 * cell) {
+        this.context.fillRect(x, row * cell, cell, cell);
+      }
+    }
+  }
 }
 
 @Entry
@@ -28,6 +64,21 @@ struct Index {
   @State busyMessage: string = '';
   @State summaryMessage: string = '';
   @State errorMessage: string = '';
+  @State showDetail: boolean = false;
+  @State detailImage: ResultImage | undefined = undefined;
+  @State detailLabel: string = '';
+  @State detailCheckerboard: boolean = false;
+  @State detailScale: number = 1;
+  private pinchStartScale: number = 1;
+  private cache: DemoCache | undefined = undefined;
+  private preparedCache: boolean = false;
+
+  aboutToAppear(): void {
+    if (!this.preparedCache) {
+      this.preparedCache = true;
+      this.cleanTempCache(false);
+    }
+  }
 
   build() {
     Scroll() {
@@ -146,7 +197,7 @@ struct Index {
           this.buildCompressResultCard(item)
         }, (item: CompressInfo): string => item.compressedPath)
 
-        if (this.cardList.length > 0 && this.busyMessage === '') {
+        if (this.busyMessage === '') {
           Button('清理临时缓存')
             .width('100%')
             .height(40)
@@ -161,6 +212,12 @@ struct Index {
     .height('100%')
     .width('100%')
     .backgroundColor('#F1F5F9')
+    .bindContentCover(this.showDetail, this.detailPreview(), {
+      onDisappear: () => {
+        this.showDetail = false;
+        this.detailImage = undefined;
+      }
+    })
   }
 
   @Builder
@@ -175,19 +232,19 @@ struct Index {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-        Text(item.compressedSize < item.originalSize ? `节省 ${item.compressionRatio || '<0.01'}%` : '原样输出')
+        Text(item.compressed.size < item.original.size ? `节省 ${item.compressionRatio || '<0.01'}%` : item.copyLabel)
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
-          .fontColor(item.compressedSize < item.originalSize ? '#14664D' : '#45566F')
-          .backgroundColor(item.compressedSize < item.originalSize ? '#E9F6EF' : '#EEF2F7')
+          .fontColor(item.compressed.size < item.original.size ? '#14664D' : '#45566F')
+          .backgroundColor(item.compressed.size < item.original.size ? '#E9F6EF' : '#EEF2F7')
           .borderRadius(6)
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
       }
       .width('100%')
 
       Row({ space: 10 }) {
-        this.preview('原图', item.originalPreview, item.originalSize, '#17263A')
-        this.preview('压缩后', item.compressedPreview, item.compressedSize, '#14664D')
+        this.preview('原图', item.original, '#17263A')
+        this.preview('压缩后', item.compressed, '#14664D')
       }
       .width('100%')
       .alignItems(VerticalAlign.Top)
@@ -203,8 +260,8 @@ struct Index {
 
           Blank()
 
-          if (item.compressedSize < item.originalSize) {
-            Text(`减少 ${LubanUtils.formatFileSize(item.originalSize - item.compressedSize)}`)
+          if (item.compressed.size < item.original.size) {
+            Text(`减少 ${LubanUtils.formatFileSize(item.original.size - item.compressed.size)}`)
               .fontSize(12)
               .fontColor('#14664D')
           }
@@ -230,24 +287,39 @@ struct Index {
   }
 
   @Builder
-  preview(label: string, uri: string, size: number, sizeColor: string) {
+  preview(label: string, picture: ResultImage, sizeColor: string) {
     Column({ space: 0 }) {
-      Image(uri)
-        .width('100%')
-        .height(168)
-        .autoResize(true)
-        .objectFit(ImageFit.Contain)
-        .backgroundColor('#EBF1F7')
+      Stack() {
+        if (this.supportsTransparency(picture)) {
+          Checkerboard()
+        }
+        Image(picture.uri)
+          .width('100%')
+          .height('100%')
+          .autoResize(true)
+          .objectFit(ImageFit.Contain)
+      }
+      .width('100%')
+      .height(168)
+      .backgroundColor('#EBF1F7')
+      .accessibilityDescription(`查看${label}大图`)
+      .onClick(() => this.openDetail(label, picture))
 
       Column({ space: 4 }) {
         Text(label)
           .fontSize(12)
           .fontColor('#45566F')
 
-        Text(LubanUtils.formatFileSize(size))
+        Text(LubanUtils.formatFileSize(picture.size))
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
           .fontColor(sizeColor)
+
+        if (this.imageMetadata(picture) !== '') {
+          Text(this.imageMetadata(picture))
+            .fontSize(11)
+            .fontColor('#45566F')
+        }
       }
       .width('100%')
       .padding({ left: 10, right: 10, top: 8, bottom: 10 })
@@ -260,48 +332,147 @@ struct Index {
     .clip(true)
   }
 
-  private async selectAlbum(maxCount: number): Promise<void> {
-    await this.selectSources('等待从相册选图', (): Promise<string[]> => PhotoHelper.selectMultiple(maxCount, false, false));
+  @Builder
+  detailPreview() {
+    if (this.detailImage !== undefined) {
+      Column({ space: 14 }) {
+        Row({ space: 12 }) {
+          Column({ space: 4 }) {
+            Text(this.detailLabel)
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+            Text(this.imageMetadata(this.detailImage))
+              .fontSize(13)
+              .fontColor('#45566F')
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button('关闭').onClick(() => { this.showDetail = false; })
+        }
+        .width('100%')
+
+        Stack() {
+          if (this.detailCheckerboard) {
+            Checkerboard()
+          }
+          Image(this.detailImage.uri)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Contain)
+            .autoResize(this.resizeDetail(this.detailImage))
+            .scale({ x: this.detailScale, y: this.detailScale })
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .backgroundColor('#E6EDF5')
+        .clip(true)
+        .gesture(GestureGroup(GestureMode.Parallel,
+          TapGesture({ count: 2 }).onAction(() => { this.detailScale = this.detailScale > 1 ? 1 : 2; }),
+          PinchGesture()
+            .onActionStart(() => { this.pinchStartScale = this.detailScale; })
+            .onActionUpdate((event: GestureEvent) => {
+              this.detailScale = Math.max(1, Math.min(4, this.pinchStartScale * event.scale));
+            })
+        ))
+
+        Row({ space: 8 }) {
+          Text('双指缩放 · 双击切换').fontSize(12).layoutWeight(1)
+          if (this.supportsTransparency(this.detailImage)) {
+            Text('棋盘格').fontSize(12)
+            Toggle({ type: ToggleType.Switch, isOn: this.detailCheckerboard })
+              .onChange((enabled: boolean) => { this.detailCheckerboard = enabled; })
+          }
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .height('100%')
+      .padding(16)
+      .backgroundColor('#F1F5F9')
+    }
   }
 
-  private async capturePhoto(): Promise<void> {
-    await this.selectSources('等待拍照', async (): Promise<string[]> => {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-      if (context === undefined) {
-        throw new Error('当前页面无法打开系统相机');
-      }
-      const path = await PhotoHelper.takePhoto(context);
-      return path === null ? [] : [path];
+  private openDetail(label: string, picture: ResultImage): void {
+    if (this.busyMessage !== '') {
+      return;
+    }
+    this.detailLabel = label;
+    this.detailImage = picture;
+    this.detailScale = 1;
+    this.detailCheckerboard = this.supportsTransparency(picture);
+    this.showDetail = true;
+  }
+
+  private supportsTransparency(picture: ResultImage): boolean {
+    return picture.mimeType === 'image/png' || picture.mimeType === 'image/webp';
+  }
+
+  private imageMetadata(picture: ResultImage): string {
+    const extension = LubanUtils.getExtensionByMime(picture.mimeType || '', '');
+    const format = extension === 'jpg' ? 'JPEG' : extension.toUpperCase();
+    if (!picture.width || !picture.height) {
+      return format;
+    }
+    const dimensions = `${picture.width}×${picture.height}`;
+    return format ? `${dimensions} · ${format}` : dimensions;
+  }
+
+  private resizeDetail(picture: ResultImage): boolean {
+    // Decode at full resolution only for a single bounded preview, never for thumbnails.
+    return !picture.width || !picture.height || picture.width * picture.height > 12_000_000;
+  }
+
+  private originalCopyLabel(reason?: string): string {
+    switch (reason) {
+      case 'belowSizeThreshold': return '低于体积阈值';
+      case 'belowPixelThreshold': return '低于分辨率阈值';
+      case 'encodedNotSmaller': return '编码未缩小';
+      default: return '原样输出';
+    }
+  }
+
+  private async selectAlbum(maxCount: number): Promise<void> {
+    await this.selectSources('等待从相册选图', async (): Promise<SelectedImage[]> => {
+      const paths = await PhotoHelper.selectMultiple(maxCount, false, false);
+      return Array.from(new Set<string>(paths)).map((path: string): SelectedImage => {
+        return { path: path, previewUri: this.toPreviewUri(path) };
+      });
     });
   }
 
-  private async selectSources(message: string, pick: () => Promise<string[]>): Promise<void> {
+  private async capturePhoto(): Promise<void> {
+    await this.selectSources('等待拍照', async (): Promise<SelectedImage[]> => {
+      const photo = await PhotoHelper.takePhoto(this.hostContext(), this.getCache());
+      if (photo === null) {
+        return [];
+      }
+      return [{ path: photo.path, previewUri: this.toPreviewUri(photo.path), captureDirectory: photo.directory }];
+    });
+  }
+
+  private async selectSources(message: string, pick: () => Promise<SelectedImage[]>): Promise<void> {
     if (this.busyMessage !== '') {
       return;
     }
     this.busyMessage = message;
     this.errorMessage = '';
-    let paths: string[] = [];
     try {
-      paths = await pick();
-      if (paths.length === 0) {
+      const next = await pick();
+      if (next.length === 0) {
         return;
       }
 
-      const next = Array.from(new Set<string>(paths)).map((path: string): SelectedImage => {
-        return { path: path, previewUri: this.toPreviewUri(path) };
-      });
       const previous = this.selectedImages;
       const previousCards = this.cardList;
       this.selectedImages = next;
       this.cardList = [];
       this.summaryMessage = '';
       await this.deleteOutputFiles(previousCards);
-      await this.releaseUnusedCaptures(previous.map((item: SelectedImage): string => item.path));
+      await this.releaseUnusedCaptures(previous);
     } catch (error) {
       this.errorMessage = (error as Error).message || '无法获取照片';
     } finally {
-      await this.releaseUnusedCaptures(paths);
       this.busyMessage = '';
     }
   }
@@ -315,11 +486,12 @@ struct Index {
     const selections = this.selectedImages;
     const paths = selections.map((item: SelectedImage): string => item.path);
     try {
+      const outputDir = this.getCache().directory;
       const start = systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, true);
       const results = await Luban.with(paths)
         .ignoreBy(50)
         .setFocusAlpha(this.keepAlpha)
-        .setTargetDir(LubanUtils.getCacheDirPath('luban_demo'))
+        .setTargetDir(outputDir)
         .filter((path: string): boolean => LubanUtils.getFileExtension(path) !== 'gif')
         .getResults();
       const elapsedMs = Math.round((systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, true) - start) / 1000000);
@@ -340,12 +512,23 @@ struct Index {
 
         cards.push({
           sourceName: this.resultName(original.path),
-          originalPreview: original.previewUri,
-          compressedPreview: this.toPreviewUri(compressedPath),
+          original: {
+            uri: original.previewUri,
+            size: originalSize,
+            width: result.originalWidth,
+            height: result.originalHeight,
+            mimeType: result.originalMimeType
+          },
+          compressed: {
+            uri: this.toPreviewUri(compressedPath),
+            size: compressedSize,
+            width: result.outputWidth,
+            height: result.outputHeight,
+            mimeType: result.outputMimeType
+          },
           compressedPath: compressedPath,
-          originalSize: originalSize,
-          compressedSize: compressedSize,
-          compressionRatio: LubanUtils.calculateCompressionRatio(originalSize, compressedSize)
+          compressionRatio: LubanUtils.calculateCompressionRatio(originalSize, compressedSize),
+          copyLabel: this.originalCopyLabel(result.copyReason)
         });
       }
       const previousCards = this.cardList;
@@ -394,23 +577,39 @@ struct Index {
       this.summaryMessage = '';
       this.errorMessage = '';
       await this.deleteOutputFiles(previousCards);
-      await this.releaseUnusedCaptures(previous.map((item: SelectedImage): string => item.path));
+      await this.releaseUnusedCaptures(previous);
     } finally {
       this.busyMessage = '';
     }
   }
 
-  private async releaseUnusedCaptures(paths: string[]): Promise<void> {
-    for (const path of paths) {
-      if (!this.selectedImages.some((item: SelectedImage) => item.path === path)) {
-        await PhotoHelper.releaseCapture(path);
+  private async releaseUnusedCaptures(photos: SelectedImage[]): Promise<void> {
+    const cache = this.cache;
+    if (cache === undefined) {
+      return;
+    }
+    for (const photo of photos) {
+      if (photo.captureDirectory === undefined || this.selectedImages.some((item: SelectedImage): boolean =>
+        item.path === photo.path)) {
+        continue;
+      }
+      try {
+        await cache.removeCapture(photo.captureDirectory);
+      } catch (error) {
+        console.warn('清理拍照缓存失败', error);
       }
     }
   }
 
   private async deleteOutputFiles(cards: CompressInfo[]): Promise<void> {
+    const cache = this.cache;
+    if (cache === undefined) {
+      return;
+    }
+    const prefix = `${cache.directory}/`;
     for (const card of cards) {
-      if (this.cardList.some((current: CompressInfo) => current.compressedPath === card.compressedPath)) {
+      if (!card.compressedPath.startsWith(prefix) || card.compressedPath.substring(prefix.length).includes('/') ||
+        this.cardList.some((current: CompressInfo): boolean => current.compressedPath === card.compressedPath)) {
         continue;
       }
       try {
@@ -421,23 +620,48 @@ struct Index {
     }
   }
 
-  /**
-   * 清理临时缓存文件
-   */
-  private cleanTempCache() {
-    try {
-      console.log('🧹 开始清理临时缓存...');
-      const cleanedCount = LubanUtils.cleanTempCache();
-      console.log(`✅ 清理完成，删除了 ${cleanedCount} 个临时文件`);
+  private hostContext(): common.UIAbilityContext {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (context === undefined) {
+      throw new Error('当前页面无法访问 Demo 缓存');
+    }
+    return context;
+  }
 
-      // 可以在这里显示一个简单的提示（如果需要的话）
-      if (cleanedCount > 0) {
-        console.log(`🎉 成功清理 ${cleanedCount} 个临时文件`);
-      } else {
-        console.log('📁 临时缓存目录为空，无需清理');
+  private getCache(): DemoCache {
+    if (this.cache === undefined) {
+      this.cache = new DemoCache(LubanUtils.getCacheDirPath());
+    }
+    return this.cache;
+  }
+
+  private async cleanTempCache(includeCurrent: boolean = true): Promise<void> {
+    if (this.busyMessage !== '') {
+      return;
+    }
+    this.busyMessage = '正在清理缓存';
+    this.errorMessage = '';
+    try {
+      let removed = 0;
+      if (includeCurrent) {
+        this.selectedImages = [];
+        this.cardList = [];
+        this.summaryMessage = '';
+        this.showDetail = false;
+        const cache = this.cache;
+        this.cache = undefined;
+        if (cache !== undefined && await cache.clear()) {
+          removed++;
+        }
+      }
+      removed += await DemoCache.clearInactive(LubanUtils.getCacheDirPath());
+      if (includeCurrent) {
+        this.summaryMessage = removed > 0 ? `已清理 ${removed} 个 Demo 缓存目录` : '没有需要清理的 Demo 缓存';
       }
     } catch (error) {
-      console.error('❌ 清理临时缓存失败:', error);
+      this.errorMessage = (error as Error).message || '清理 Demo 缓存失败';
+    } finally {
+      this.busyMessage = '';
     }
   }
 }

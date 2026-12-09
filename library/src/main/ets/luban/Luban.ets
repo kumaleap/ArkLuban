@@ -3,6 +3,7 @@
  * 提供链式调用 API，仿照 Android 版本的使用方式
  */
 
+import { DecodedPixelBudget } from './DecodedPixelBudget';
 import { LubanEngine } from './LubanEngine';
 import { LubanBatchOutputs, LubanOutput } from './LubanOutput';
 import { LubanUtils } from './LubanUtils';
@@ -20,6 +21,7 @@ import { LogUtil } from './LogUtil';
  */
 export class LubanBuilder {
   private config: CompressConfig;
+  private decodedBudgetBytes?: number;
 
   constructor(paths: string | string[]) {
     this.config = {
@@ -88,6 +90,17 @@ export class LubanBuilder {
    */
   setMaxConcurrency(count: number): LubanBuilder {
     this.config.maxConcurrency = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 3;
+    return this;
+  }
+
+  /**
+   * 按目标像素数控制单批同时解码的位图占用。传入 0 可关闭预算。
+   * @param mebibytes 解码位图的估算预算（MiB）
+   * @returns 构建器实例
+   */
+  setDecodeMemoryBudget(mebibytes: number): LubanBuilder {
+    const bytes = Math.floor(mebibytes * 1024 * 1024);
+    this.decodedBudgetBytes = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
     return this;
   }
 
@@ -233,6 +246,8 @@ export class LubanBuilder {
     const quality = this.config.quality;
     const onRename = this.config.onRename;
     const count = Math.min(this.config.maxConcurrency ?? 3, paths.length);
+    const decodedBudget = this.decodedBudgetBytes !== undefined && count > 1
+      ? new DecodedPixelBudget(this.decodedBudgetBytes) : undefined;
     let targetDir: string;
     try {
       targetDir = this.config.targetDir || LubanUtils.getDefaultOutputDir();
@@ -243,7 +258,7 @@ export class LubanBuilder {
       });
     }
 
-    const outputs = new LubanBatchOutputs(this.config.paths, count);
+    const outputs = new LubanBatchOutputs(this.config.paths, count, decodedBudget);
     const results: CompressResult[] = new Array<CompressResult>(paths.length);
     let nextIndex = 0;
     const worker = async (): Promise<void> => {
