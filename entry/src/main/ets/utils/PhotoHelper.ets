@@ -1,3 +1,6 @@
+import { common } from '@kit.AbilityKit';
+import { camera, cameraPicker } from '@kit.CameraKit';
+import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
@@ -8,6 +11,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 export class PhotoHelper {
   // 默认最大选择数量
   private static readonly PHOTO_DEFAULT_SELECT_NUMBER = 9;
+  private static readonly captures: Map<string, string> = new Map<string, string>();
 
   /**
    * 通过选择模式拉起photoPicker界面，用户可以选择一个或多个图片/视频。
@@ -15,34 +19,13 @@ export class PhotoHelper {
    * @returns
    */
   static async select(options?: photoAccessHelper.PhotoSelectOptions): Promise<Array<string>> {
-    try {
-      if (!options) {
-        options = new photoAccessHelper.PhotoSelectOptions();
-      }
-      if (!options.MIMEType) { //可选择的媒体文件类型，若无此参数，则默认为图片和视频类型。
-        options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
-      }
-      if (!options.maxSelectNumber) { //选择媒体文件数量的最大值,默认9
-        options.maxSelectNumber = PhotoHelper.PHOTO_DEFAULT_SELECT_NUMBER;
-      }
-      if (options.isPhotoTakingSupported == undefined) {
-        options.isPhotoTakingSupported = true; //支持拍照。
-      }
-      if (options.isEditSupported == undefined) {
-        options.isEditSupported = true; //支持编辑照片。
-      }
-      let photoPicker = new photoAccessHelper.PhotoViewPicker();
-      let photoSelectResult: photoAccessHelper.PhotoSelectResult = await photoPicker.select(options);
-      if (photoSelectResult && photoSelectResult.photoUris && photoSelectResult.photoUris.length > 0) {
-        return photoSelectResult.photoUris
-      } else {
-        return [];
-      }
-    } catch (err) {
-      let error = err as BusinessError;
-      console.error(`PhotoHelper-select-异常 ~ code: ${error.code} -·- message: ${error.message}`);
-      return [];
-    }
+    const pickerOptions = options ?? new photoAccessHelper.PhotoSelectOptions();
+    pickerOptions.MIMEType = pickerOptions.MIMEType || photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+    pickerOptions.maxSelectNumber = pickerOptions.maxSelectNumber || PhotoHelper.PHOTO_DEFAULT_SELECT_NUMBER;
+    pickerOptions.isPhotoTakingSupported = pickerOptions.isPhotoTakingSupported ?? true;
+    pickerOptions.isEditSupported = pickerOptions.isEditSupported ?? true;
+    const result = await new photoAccessHelper.PhotoViewPicker().select(pickerOptions);
+    return result?.photoUris ?? [];
   }
 
   /**
@@ -52,13 +35,7 @@ export class PhotoHelper {
    * @returns 返回单个图片 URI，如果没有选择则返回 null
    */
   static async selectSingle(supportTaking: boolean = true, supportEdit: boolean = true): Promise<string | null> {
-    const options = new photoAccessHelper.PhotoSelectOptions();
-    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
-    options.maxSelectNumber = 1;
-    options.isPhotoTakingSupported = supportTaking;
-    options.isEditSupported = supportEdit;
-
-    const uris = await PhotoHelper.select(options);
+    const uris = await PhotoHelper.selectMultiple(1, supportTaking, supportEdit);
     return uris.length > 0 ? uris[0] : null;
   }
 
@@ -79,25 +56,58 @@ export class PhotoHelper {
     options.maxSelectNumber = maxCount;
     options.isPhotoTakingSupported = supportTaking;
     options.isEditSupported = supportEdit;
+    options.isOriginalSupported = true;
 
     return await PhotoHelper.select(options);
   }
 
   /**
-   * 只拍照，不选择相册
-   * @param supportEdit 是否支持编辑，默认 true
-   * @returns 返回拍照的图片 URI，如果取消则返回 null
+   * 使用系统相机拍照，返回应用缓存中的源图路径。
    */
-  static async takePhoto(supportEdit: boolean = true): Promise<string | null> {
-    const options = new photoAccessHelper.PhotoSelectOptions();
-    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
-    options.maxSelectNumber = 1;
-    options.isPhotoTakingSupported = true;
-    options.isEditSupported = supportEdit;
-    // 注意：这里仍然会显示相册选择界面，但用户可以选择拍照
+  static async takePhoto(context: common.UIAbilityContext): Promise<string | null> {
+    const directory = await fileIo.mkdtemp(`${context.cacheDir}/luban-capture-XXXXXX`);
+    const path = `${directory}/capture.jpg`;
+    try {
+      const target = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE);
+      await fileIo.close(target);
+      const profile: cameraPicker.PickerProfile = {
+        cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK,
+        saveUri: fileUri.getUriFromPath(path)
+      };
+      const result = await cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], profile);
+      // 关闭相机可能返回 0，但没有照片 URI。
+      if (!result.resultUri && (result.resultCode === 0 || result.resultCode === -1)) {
+        return null;
+      }
+      if (result.resultCode !== 0 || result.mediaType !== cameraPicker.PickerMediaType.PHOTO ||
+        !result.resultUri || (await fileIo.stat(path)).size === 0) {
+        throw new Error('相机没有返回可读取的照片');
+      }
+      PhotoHelper.captures.set(path, directory);
+      return path;
+    } finally {
+      if (!PhotoHelper.captures.has(path)) {
+        await PhotoHelper.removeCaptureDirectory(directory);
+      }
+    }
+  }
 
-    const uris = await PhotoHelper.select(options);
-    return uris.length > 0 ? uris[0] : null;
+  static async releaseCapture(path: string): Promise<void> {
+    const directory = PhotoHelper.captures.get(path);
+    if (directory !== undefined) {
+      PhotoHelper.captures.delete(path);
+      await PhotoHelper.removeCaptureDirectory(directory);
+    }
+  }
+
+  private static async removeCaptureDirectory(directory: string): Promise<void> {
+    try {
+      await fileIo.rmdir(directory);
+    } catch (error) {
+      if ((error as BusinessError).code !== 13900002) {
+        console.warn('清理拍照测试文件失败', error);
+      }
+    }
   }
 
   /**
@@ -120,4 +130,4 @@ export class PhotoHelper {
 
     return await PhotoHelper.select(options);
   }
-} 
+}
