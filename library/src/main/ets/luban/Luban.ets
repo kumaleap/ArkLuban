@@ -4,7 +4,7 @@
  */
 
 import { LubanEngine } from './LubanEngine';
-import { LubanOutput } from './LubanOutput';
+import { LubanBatchOutputs, LubanOutput } from './LubanOutput';
 import { LubanUtils } from './LubanUtils';
 import {
   CompressionPredicate,
@@ -191,7 +191,12 @@ export class LubanBuilder {
 
     for (const result of results) {
       if (result.success && result.filePath !== undefined) {
-        onSuccess?.(result.filePath);
+        try {
+          onSuccess?.(result.filePath);
+        } catch (error) {
+          LogUtil.error('压缩成功回调执行失败', error);
+          onError?.(error as Error);
+        }
       } else {
         onError?.(result.error ?? new Error('压缩失败'));
       }
@@ -238,7 +243,7 @@ export class LubanBuilder {
       });
     }
 
-    const outputPaths = new Set<string>();
+    const outputs = new LubanBatchOutputs(this.config.paths, count);
     const results: CompressResult[] = new Array<CompressResult>(paths.length);
     let nextIndex = 0;
     const worker = async (): Promise<void> => {
@@ -253,7 +258,7 @@ export class LubanBuilder {
           }
           const targetPath = LubanEngine.generateCompressedFileName(sourcePath, targetDir, customName);
           results[index] = await LubanEngine.compressSingle(sourcePath, targetPath, focusAlpha, ignoreBy, quality,
-            outputPaths);
+            outputs);
         } catch (error) {
           results[index] = { success: false, sourcePath: sourcePath, error: error as Error };
         }

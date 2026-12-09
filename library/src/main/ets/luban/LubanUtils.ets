@@ -5,7 +5,6 @@
 
 import { fileIo } from '@kit.CoreFileKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import fs from '@ohos.file.fs';
 import { LogUtil } from './LogUtil';
 import { copyContents } from './LubanFileIO';
 import { FilterCollection, CompressionPredicate, LubanContext, PreprocessedImageFile } from './LubanTypes';
@@ -15,6 +14,7 @@ import { FilterCollection, CompressionPredicate, LubanContext, PreprocessedImage
  */
 export class LubanUtils {
   private static appContext: LubanContext | undefined = undefined;
+  private static readonly activeTempCopies: Map<string, string> = new Map<string, string>();
 
   /**
    * 注入应用 Context，避免库内部依赖已废弃的全局 getContext。
@@ -228,20 +228,15 @@ export class LubanUtils {
    */
   static async getFileSizeInBytes(filePath: string): Promise<number> {
     try {
-      if (LubanUtils.isUri(filePath)) {
-        // 对于 URI，通过 fs.open 获取文件信息
-        LogUtil.debug(`📏 获取 URI 文件大小: ${filePath}`);
-        const file = await fs.open(filePath, fs.OpenMode.READ_ONLY);
-        try {
-          const stat = await fs.stat(file.fd);
-          return stat.size;
-        } finally {
-          await fs.close(file.fd);
-        }
-      } else {
-        // 对于普通路径，直接使用 fileIo.statSync
-        const size = fileIo.statSync(filePath).size;
-        return size;
+      if (!LubanUtils.isUri(filePath)) {
+        return (await fileIo.stat(filePath)).size;
+      }
+
+      const file = await fileIo.open(filePath, fileIo.OpenMode.READ_ONLY);
+      try {
+        return (await fileIo.stat(file.fd)).size;
+      } finally {
+        await fileIo.close(file);
       }
     } catch (error) {
       LogUtil.error('获取文件大小失败:', error);
@@ -541,8 +536,36 @@ export class LubanUtils {
    * @returns 复制后的文件路径
    */
   static async copyToTemp(srcFileUri: string, targetDir: string = "luban"): Promise<string> {
+    return await LubanUtils.copyTempFile(srcFileUri, targetDir, false);
+  }
+
+  /** @internal 持有压缩过程中的临时副本，直到引擎释放。 */
+  static async createTempCopy(srcFileUri: string): Promise<string> {
+    return await LubanUtils.copyTempFile(srcFileUri, 'luban', true);
+  }
+
+  /** @internal 关闭图片源后删除引擎持有的临时副本。 */
+  static async releaseTempCopy(path: string): Promise<void> {
+    const fileName = LubanUtils.getFileName(path);
+    if (LubanUtils.activeTempCopies.get(fileName) !== path) {
+      return;
+    }
+
+    try {
+      await fileIo.unlink(path);
+    } catch (error) {
+      if ((error as BusinessError).code !== 13900002) {
+        LogUtil.warn('删除压缩临时副本失败:', error);
+      }
+    } finally {
+      LubanUtils.activeTempCopies.delete(fileName);
+    }
+  }
+
+  private static async copyTempFile(srcFileUri: string, targetDir: string, protect: boolean): Promise<string> {
     let stagingDir: string | undefined;
     let stagingPath: string | undefined;
+    let protectedName: string | undefined;
     try {
       let destinationDir = LubanUtils.getContext().tempDir;
       if (targetDir.trim() !== '') {
@@ -585,6 +608,16 @@ export class LubanUtils {
         }
       }
 
+      if (protect) {
+        const fileName = LubanUtils.getFileName(tempFilePath);
+        if (LubanUtils.activeTempCopies.has(fileName)) {
+          throw new Error('压缩临时副本名称冲突');
+        }
+        // Publish the reservation before the file becomes visible to cache cleanup.
+        LubanUtils.activeTempCopies.set(fileName, tempFilePath);
+        protectedName = fileName;
+      }
+
       await fileIo.moveFile(stagingPath, tempFilePath, 1);
       stagingPath = undefined;
       return tempFilePath;
@@ -593,6 +626,9 @@ export class LubanUtils {
       throw new Error(`复制文件到临时目录失败: ${error}`);
     } finally {
       if (stagingPath !== undefined) {
+        if (protectedName !== undefined) {
+          LubanUtils.activeTempCopies.delete(protectedName);
+        }
         try {
           await fileIo.unlink(stagingPath);
         } catch (error) {
@@ -681,7 +717,7 @@ export class LubanUtils {
         for (const fileName of tempFiles) {
           try {
             const filePath = tempDirPath + LubanUtils.separator + fileName;
-            if (fileIo.statSync(filePath).isFile()) {
+            if (!LubanUtils.activeTempCopies.has(fileName) && fileIo.statSync(filePath).isFile()) {
               fileIo.unlinkSync(filePath);
               totalCleanedCount++;
               LogUtil.debug(`🗑️ 删除临时文件: ${fileName}`);
@@ -703,7 +739,7 @@ export class LubanUtils {
         for (const fileName of cacheFiles) {
           try {
             const filePath = cacheDirPath + LubanUtils.separator + fileName;
-            if (fileIo.statSync(filePath).isFile()) {
+            if (!LubanUtils.activeTempCopies.has(fileName) && fileIo.statSync(filePath).isFile()) {
               fileIo.unlinkSync(filePath);
               totalCleanedCount++;
               LogUtil.debug(`🗑️ 删除缓存文件: ${fileName}`);

@@ -6,7 +6,7 @@ import { LogUtil } from './LogUtil';
 import { CompressionCalculator } from './CompressionCalculator';
 import { Compressor } from './Compressor';
 import { ImageLoader } from './ImageLoader';
-import { LubanOutput, OutputSource } from './LubanOutput';
+import { LubanBatchOutputs, LubanOutput, OutputSource } from './LubanOutput';
 
 interface CompressionInput {
   file: fileIo.File;
@@ -26,13 +26,14 @@ export class LubanEngine {
     focusAlpha: boolean = false,
     ignoreBy: number = 100,
     quality?: number,
-    batchPaths?: Set<string>
+    batch?: Set<string> | LubanBatchOutputs
   ): Promise<CompressResult> {
     let input: CompressionInput | undefined;
     let tempPath: string | undefined;
     try {
       const sourceIsUri = LubanUtils.isUri(sourcePath);
-      if (!targetPath.trim() || targetPath.endsWith('/') || LubanUtils.isUri(targetPath)) {
+      const fileName = targetPath.substring(targetPath.lastIndexOf('/') + 1);
+      if (!fileName.trim() || fileName === '.' || fileName === '..' || LubanUtils.isUri(targetPath)) {
         throw new Error('压缩目标必须是应用可写的普通文件路径');
       }
       if (sourcePath === targetPath) {
@@ -40,16 +41,23 @@ export class LubanEngine {
       }
 
       let originalInode: bigint | undefined;
+      const sourceFile = await fileIo.open(sourcePath, fileIo.OpenMode.READ_ONLY);
       try {
-        input = await LubanEngine.openInput(sourcePath, ignoreBy, sourceIsUri, (inode: bigint): void => {
+        input = await LubanEngine.readInput(sourceFile, ignoreBy, sourceIsUri, (inode: bigint): void => {
           originalInode = inode;
         });
       } catch (error) {
         if (!sourceIsUri) {
           throw error as Error;
         }
-        tempPath = await LubanUtils.copyToTemp(sourcePath);
-        input = await LubanEngine.openInput(tempPath, ignoreBy);
+        try {
+          tempPath = await LubanUtils.createTempCopy(sourcePath);
+          const tempFile = await fileIo.open(tempPath, fileIo.OpenMode.READ_ONLY);
+          input = await LubanEngine.readInput(tempFile, ignoreBy);
+        } catch (fallbackError) {
+          LogUtil.warn(LubanEngine.TAG, '读取 URI 临时副本失败', fallbackError);
+          throw error as Error;
+        }
       }
 
       let compressedData: ArrayBuffer | undefined;
@@ -72,13 +80,16 @@ export class LubanEngine {
         ? LubanUtils.getExtensionByMime(input.mimeType, LubanUtils.getFileExtension(sourcePath) || 'img')
         : LubanUtils.getExtensionByMime(format);
       const filePath = LubanEngine.resolveTargetPath(targetPath, extension);
+      if (filePath !== targetPath) {
+        await LubanOutput.statTargetFile(targetPath);
+      }
       const outputSource: OutputSource = {
         fd: input.file.fd,
         size: input.stat.size,
         inode: originalInode ?? input.stat.ino,
         isUri: sourceIsUri && tempPath === undefined
       };
-      const compressedSize = await LubanOutput.save(filePath, outputSource, compressedData, batchPaths);
+      const compressedSize = await LubanOutput.save(filePath, outputSource, compressedData, batch);
       return {
         success: true,
         sourcePath: sourcePath,
@@ -95,25 +106,20 @@ export class LubanEngine {
         await LubanEngine.closeInput(input.file, input.source);
       }
       if (tempPath !== undefined) {
-        try {
-          await fileIo.unlink(tempPath);
-        } catch (error) {
-          LogUtil.warn(LubanEngine.TAG, '清理源图临时文件失败', error);
-        }
+        await LubanUtils.releaseTempCopy(tempPath);
       }
     }
   }
 
-  private static async openInput(
-    path: string,
+  private static async readInput(
+    file: fileIo.File,
     ignoreBy: number,
     isUri: boolean = false,
     recordInode?: (inode: bigint) => void
   ): Promise<CompressionInput> {
-    const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
-    const fd = file.fd;
     let source: image.ImageSource | undefined;
     try {
+      const fd = file.fd;
       const stat = await fileIo.stat(fd);
       if (!stat.isFile()) {
         throw new Error('输入不是可定位的图片文件');

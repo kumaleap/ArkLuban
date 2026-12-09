@@ -10,6 +10,8 @@ export class Compressor {
   private static readonly DEFAULT_JPEG_QUALITY: number = 60;
   private static readonly LOW_QUALITY: number = 5;
   private static readonly HIGH_QUALITY: number = 95;
+  private static readonly DEFAULT_PNG_BUFFER_BYTES: number = 25 * 1024 * 1024;
+  private static readonly MAX_PACKING_BUFFER_BYTES: number = 0xFFFFFFFF;
 
   static async compress(
     pixelMap: image.PixelMap,
@@ -66,6 +68,15 @@ export class Compressor {
         format: format,
         quality: quality
       };
+      if (format === CompressFormat.PNG) {
+        const bound = Compressor.getPngBufferBound(pixelMap);
+        if (bound > Compressor.MAX_PACKING_BUFFER_BYTES) {
+          throw new Error('PNG 编码缓冲区超过系统限制');
+        }
+        if (bound > Compressor.DEFAULT_PNG_BUFFER_BYTES) {
+          packOpts.bufferSize = bound;
+        }
+      }
       // 使用 API 12 支持的编码接口。
       return await imagePackerApi.packing(pixelMap, packOpts);
     } catch (error) {
@@ -78,6 +89,16 @@ export class Compressor {
         LogUtil.warn(Compressor.TAG, `释放 ImagePacker 失败: ${(releaseError as Error).message}`);
       }
     }
+  }
+
+  private static getPngBufferBound(pixelMap: image.PixelMap): number {
+    const size = pixelMap.getImageInfoSync().size;
+    const pixelBytes = Math.max(pixelMap.getPixelBytesNumber(), size.width * size.height * 4);
+    // 每行包含一个过滤器字节，再为 zlib 数据、PNG 块头和元数据预留空间。
+    const filteredBytes = pixelBytes + size.height;
+    const deflatedBytes = filteredBytes + Math.floor(filteredBytes / 4096) +
+      Math.floor(filteredBytes / 16384) + Math.floor(filteredBytes / 33554432) + 13;
+    return deflatedBytes + Math.ceil(deflatedBytes / 8192) * 12 + 64 * 1024;
   }
 
   private static normalizeQuality(quality: number): number {

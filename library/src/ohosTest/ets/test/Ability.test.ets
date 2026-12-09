@@ -15,8 +15,8 @@ async function writeFixture(path: string, bytes: ArrayBuffer): Promise<void> {
   }
 }
 
-async function createPng(): Promise<ArrayBuffer> {
-  const colors = new Uint8Array([255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255]);
+async function createPng(red: number = 255): Promise<ArrayBuffer> {
+  const colors = new Uint8Array([red, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255]);
   const pixelMap = await image.createPixelMap(colors.buffer, {
     size: { width: 2, height: 2 },
     srcPixelFormat: image.PixelMapFormat.RGBA_8888,
@@ -32,6 +32,30 @@ async function createPng(): Promise<ArrayBuffer> {
     } finally {
       await pixelMap.release();
     }
+  }
+}
+
+async function matchesFixture(path: string, expected: ArrayBuffer): Promise<boolean> {
+  const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+  try {
+    const size = (await fileIo.stat(file.fd)).size;
+    if (size !== expected.byteLength) {
+      return false;
+    }
+    const data = new ArrayBuffer(size);
+    if (await fileIo.read(file.fd, data) !== size) {
+      return false;
+    }
+    const actual = new Uint8Array(data);
+    const fixture = new Uint8Array(expected);
+    for (let index = 0; index < size; index++) {
+      if (actual[index] !== fixture[index]) {
+        return false;
+      }
+    }
+    return true;
+  } finally {
+    await fileIo.close(file);
   }
 }
 
@@ -98,6 +122,50 @@ export default function abilityTest(): void {
       expect(results[0].filePath).assertEqual(`${directory}/shared.png`);
       expect(results[1].success).assertFalse();
       expect(results[1].sourcePath).assertEqual(second);
+    });
+
+    it('keepsOtherSourceFilesIntactWhenBatchNamesOverlap', 0, async () => {
+      const firstPng = await createPng();
+      const secondPng = await createPng(32);
+      const first = `${directory}/first.png`;
+      const second = `${directory}/second.png`;
+      const secondUri = fileUri.getUriFromPath(second);
+      await writeFixture(first, firstPng);
+      await writeFixture(second, secondPng);
+
+      const results = await Luban.with([first, secondUri]).setTargetDir(directory).setMaxConcurrency(1)
+        .onRename((source: string) => source === first ? 'second.jpg' : 'first.jpg').getResults();
+      const filtered = await Luban.with([first, second]).setTargetDir(directory)
+        .filter((source: string) => source === first).onRename(() => 'second.jpg').getResults();
+
+      expect(results[0].success).assertFalse();
+      expect(results[1].success).assertFalse();
+      expect(filtered[0].success).assertFalse();
+      expect(await matchesFixture(first, firstPng)).assertTrue();
+      expect(await matchesFixture(second, secondPng)).assertTrue();
+    });
+
+    it('reportsSuccessCallbackErrorsAndContinuesNotifying', 0, async () => {
+      const source = `${directory}/source.png`;
+      await writeFixture(source, await createPng());
+      let successes = 0;
+      let nextName = 0;
+      const failures: string[] = [];
+
+      await Luban.with([source, source]).setTargetDir(directory).setMaxConcurrency(1)
+        .onRename(() => `result_${nextName++}`)
+        .onSuccess(() => {
+          successes++;
+          if (successes === 1) {
+            throw new Error('after first output');
+          }
+        })
+        .onError((error: Error) => failures.push(error.message))
+        .launch();
+
+      expect(successes).assertEqual(2);
+      expect(failures.length).assertEqual(1);
+      expect(failures[0]).assertEqual('after first output');
     });
   });
 }

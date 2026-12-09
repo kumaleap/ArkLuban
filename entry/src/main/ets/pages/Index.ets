@@ -1,5 +1,4 @@
 import { fileIo } from '@kit.CoreFileKit';
-import { image } from '@kit.ImageKit';
 import { Luban, LubanUtils } from '@ark/luban';
 import { PhotoHelper } from '../utils/PhotoHelper';
 
@@ -9,8 +8,6 @@ interface CompressInfo {
   originalSize: number;
   compressedSize: number;
   compressionRatio: number;
-  imageWidth?: number;
-  imageHeight?: number;
 }
 
 @Entry
@@ -38,7 +35,7 @@ struct Index {
             .enabled(!this.isCompressing)
             .backgroundColor('#3498db')
             .onClick(() => {
-              this.selectSingleImageAndCompress()
+              this.selectImagesAndCompress(1);
             })
 
           Button('🖼️ 多图选择')
@@ -47,7 +44,7 @@ struct Index {
             .enabled(!this.isCompressing)
             .backgroundColor('#27ae60')
             .onClick(() => {
-              this.selectMultipleImagesAndCompress()
+              this.selectImagesAndCompress(5);
             })
         }
         .width('100%')
@@ -222,69 +219,28 @@ struct Index {
     .padding(16)
   }
 
-  /**
-   * 选择单张图片并压缩
-   */
-  private async selectSingleImageAndCompress() {
-    try {
-      this.isCompressing = true
-      this.clearResult()
-
-      console.log('🔍 使用 PhotoHelper 选择单张图片...');
-      const selectedImageUri = await PhotoHelper.selectSingle(true, true);
-
-      if (selectedImageUri) {
-        console.log('✅ 选择了图片:', selectedImageUri);
-        await this.processImageCompression(selectedImageUri);
-      } else {
-        console.log('❌ 用户取消了选择');
-        this.isCompressing = false;
-      }
-    } catch (error) {
-      this.handleCompressError(error as Error)
+  private async selectImagesAndCompress(maxCount: number): Promise<void> {
+    if (this.isCompressing) {
+      return;
     }
-  }
-
-  /**
-   * 选择多张图片并批量压缩
-   */
-  private async selectMultipleImagesAndCompress() {
+    this.isCompressing = true;
     try {
-      this.clearResult()
-      this.isCompressing = true
-      console.log('🔍 使用 PhotoHelper 选择多张图片...');
-      const selectedImageUris = await PhotoHelper.selectMultiple(5, true, true);
-
-      if (selectedImageUris.length > 0) {
-        console.log(`✅ 选择了 ${selectedImageUris.length} 张图片:`, selectedImageUris);
-
-        // 执行批量压缩
-        await this.processBatchCompression(selectedImageUris);
-      } else {
-        console.log('❌ 用户取消了选择');
-        this.isCompressing = false;
+      const imageUris = await PhotoHelper.selectMultiple(maxCount, true, true);
+      if (imageUris.length === 0) {
+        return;
       }
-    } catch (error) {
-      this.handleCompressError(error as Error)
-    }
-  }
 
-  /**
-   * 处理批量图片压缩
-   */
-  private async processBatchCompression(imageUris: Array<string>) {
-    try {
-      console.log(`🚀 批量压缩开始 - 共 ${imageUris.length} 张图片`);
       const results = await Luban.with(imageUris)
         .ignoreBy(50)
         .setFocusAlpha(false)
-        .filter(LubanUtils.FILTERS.EXCLUDE_GIF)
+        .setTargetDir(LubanUtils.getCacheDirPath('luban_demo'))
+        .filter((uri: string): boolean => LubanUtils.getFileExtension(uri) !== 'gif')
         .getResults();
-
       if (results.length === 0) {
         throw new Error('没有需要压缩的文件');
       }
 
+      const cards: CompressInfo[] = [];
       for (const result of results) {
         const originalPath = result.sourcePath;
         const compressedPath = result.filePath;
@@ -292,11 +248,11 @@ struct Index {
         const compressedSize = result.compressedSize;
         if (!result.success || !originalPath || !compressedPath ||
           originalSize === undefined || compressedSize === undefined) {
-          this.handleCompressError(result.error ?? new Error('压缩结果缺少文件信息'));
+          console.error('压缩失败:', result.error ?? new Error('压缩结果缺少文件信息'));
           continue;
         }
 
-        this.cardList.push({
+        cards.push({
           originalPath: originalPath,
           compressedPath: compressedPath,
           originalSize: originalSize,
@@ -304,115 +260,35 @@ struct Index {
           compressionRatio: LubanUtils.calculateCompressionRatio(originalSize, compressedSize)
         });
       }
-    } catch (error) {
-      this.handleCompressError(error as Error);
-    } finally {
-      this.isCompressing = false;
-    }
-  }
-
-  /**
-   * 处理图片压缩
-   */
-  private async processImageCompression(imageUri: string) {
-    try {
-      console.log('🔄 开始处理图片 URI:', imageUri);
-      // 测试 URI 处理功能
-      const testResult = LubanUtils.testUriHandling(imageUri);
-      console.log('🧪 URI 测试结果:', testResult);
-
-      // 获取原图信息
-      const originalSize = await LubanUtils.getFileSizeInBytes(imageUri);
-      let imageWidth = 0;
-      let imageHeight = 0;
-
-      // 获取图片尺寸 - 直接使用 URI，因为 image API 可以处理 file:// URI
-      try {
-        const imageSource = image.createImageSource(imageUri);
-        const imageInfo = await imageSource.getImageInfo();
-        imageWidth = imageInfo.size.width;
-        imageHeight = imageInfo.size.height;
-        console.log(`📐 图片尺寸: ${imageWidth} × ${imageHeight}`);
-      } catch (error) {
-        console.warn('获取图片信息失败:', error);
+      if (cards.length > 0) {
+        const previousCards = this.cardList;
+        this.cardList = cards;
+        await this.deleteOutputFiles(previousCards);
       }
-
-      // 使用 Luban 压缩图片 - 新的函数监听器方式
-      await Luban.with(imageUri)
-        .ignoreBy(50) // 忽略小于 50KB 的文件
-        .setFocusAlpha(false) // 不保留透明通道
-        .filter(LubanUtils.FILTERS.EXCLUDE_GIF)
-        .onStart(() => {
-          console.log('🚀 开始压缩图片...');
-          console.log(`📐 原图尺寸: ${imageWidth} × ${imageHeight}`);
-          console.log(`📁 原图大小: ${LubanUtils.formatFileSize(originalSize)}`);
-          // UI 状态已经在外层设置了 isCompressing = true
-        })
-        .onSuccess((filePath: string) => {
-          console.log('✅ 压缩成功:', filePath);
-          const compressedSize = fileIo.statSync(filePath).size;
-          const ratio = LubanUtils.calculateCompressionRatio(originalSize, compressedSize);
-          console.log(`📦 压缩后大小: ${LubanUtils.formatFileSize(compressedSize)}`);
-          console.log(`📊 压缩比: ${ratio}%`);
-          console.log(`💾 节省空间: ${LubanUtils.formatFileSize(originalSize - compressedSize)}`);
-          this.handleCompressSuccess(imageUri, filePath, originalSize, imageWidth, imageHeight);
-        })
-        .onError((error: Error) => {
-          console.error('❌ 压缩失败:', error.message);
-          this.handleCompressError(error);
-        })
-        .launch();
     } catch (error) {
-      this.handleCompressError(error as Error)
-    }
-  }
-
-  /**
-   * 处理压缩成功
-   */
-  private handleCompressSuccess(
-    originalPath: string,
-    compressedFilePath: string,
-    originalSize: number,
-    imageWidth?: number,
-    imageHeight?: number
-  ) {
-    try {
-      const compressedSize = fileIo.statSync(compressedFilePath).size;
-      const compressionRatio = LubanUtils.calculateCompressionRatio(originalSize, compressedSize);
-
-      this.cardList.push({
-        originalPath: originalPath,
-        compressedPath: compressedFilePath,
-        originalSize: originalSize,
-        compressedSize: compressedSize,
-        compressionRatio: compressionRatio,
-        imageWidth: imageWidth,
-        imageHeight: imageHeight
-      });
-    } catch (error) {
-      this.handleCompressError(new Error(`压缩成功，但获取文件信息失败: ${error.message}`));
+      console.error('压缩失败:', error);
     } finally {
       this.isCompressing = false;
     }
   }
 
-  /**
-   * 处理压缩错误
-   */
-  private handleCompressError(error: Error) {
-    console.error('压缩失败:', error);
-    this.isCompressing = false;
-    // 可以在这里显示错误提示
-    // 或者设置一个错误状态
+  private async clearResult(): Promise<void> {
+    const previousCards = this.cardList;
+    this.cardList = [];
+    await this.deleteOutputFiles(previousCards);
   }
 
-  /**
-   * 清除结果
-   */
-  private clearResult() {
-    this.cardList = [];
-    this.isCompressing = false;
+  private async deleteOutputFiles(cards: CompressInfo[]): Promise<void> {
+    for (const card of cards) {
+      if (this.cardList.some((current: CompressInfo) => current.compressedPath === card.compressedPath)) {
+        continue;
+      }
+      try {
+        await fileIo.unlink(card.compressedPath);
+      } catch (error) {
+        console.warn('删除演示输出失败:', error);
+      }
+    }
   }
 
   /**

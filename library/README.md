@@ -97,6 +97,7 @@ async function compressBatch(paths: string[]) {
 ### 回调模式
 
 `.launch()` 开始时调用 `onStart`，等待整批处理结束后按输入顺序调用 `onSuccess` 或 `onError`。
+若 `onSuccess` 抛出异常，库将异常交给 `onError`，然后继续通知后续结果。
 
 ```typescript
 import { Luban } from '@ark/luban';
@@ -141,7 +142,7 @@ interface CompressResult {
 
 - `sourcePath` 是原始输入路径或 URI，失败时可用于定位该项。
 - `filePath` 是成功写入的实际输出路径。库按写入的编码或识别出的原图格式确定后缀。指定 `targetPath` 或 `onRename` 后也应通过返回的路径读取输出。
-- 原图体积低于 `ignoreBy` 或计算后的目标像素数低于 32 万时，会复制原图作为成功结果。
+- 原图体积低于 `ignoreBy` 或计算后的目标像素数低于 32 万时，库读取图片头部的尺寸和格式后直接复制原图。这个分支跳过像素解码。
 - 压缩后如果不比原图更小，也会复制原图作为成功结果。
 
 ## 详细 API
@@ -205,7 +206,7 @@ Luban.with(paths)
 | `onStart(callback)` | 压缩开始回调 |
 | `onSuccess(callback)` | 单张图片成功回调 |
 | `onError(callback)` | 单张图片或整体流程错误回调 |
-| `onRename(callback)` | 返回文件名。同一批次内目标路径冲突会产生失败结果 |
+| `onRename(callback)` | 返回文件名。目标路径与同批次的其他输出或原图冲突时，该项失败 |
 
 ### 过滤器
 
@@ -360,7 +361,7 @@ console.log('清理文件数量:', removedCount);
 
 ### Q: 为什么我测试时一直是成功，拿不到失败项？
 
-通过图片校验后，体积或目标像素低于阈值的图片会直接复制。编码结果达到或超过原图体积时也会复制原图。两种情况都会返回成功和复制后的路径。
+读取到有效的图片头部后，体积或目标像素低于阈值的文件会直接复制。编码结果达到或超过原图体积时也会复制原图。两种情况都会返回成功和复制后的路径。
 
 ### Q: 压缩后图片发糊怎么办？
 
