@@ -257,6 +257,8 @@ LubanUtils.calculateCompressionRatio(originalSize, compressedSize);
 
 ## 高级用法
 
+大 PNG 编码的真机耗时和峰值内存对比可通过 [A/B 测试说明](tools/README.md) 运行。
+
 ### 调整清晰度
 
 普通图片的默认 JPEG 质量是 `60`。短边与长边之比不超过 `0.4` 的图片按长图处理，默认根据目标体积搜索 JPEG 质量。使用 `setQuality()` 或 `quality` 可指定固定质量，范围为 `5-95`。
