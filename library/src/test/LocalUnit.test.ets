@@ -1,33 +1,39 @@
-import { describe, beforeAll, beforeEach, afterEach, afterAll, it, expect } from '@ohos/hypium';
+import { describe, expect, it } from '@ohos/hypium';
+import { CompressionCalculator } from '../main/ets/luban/CompressionCalculator';
 
-export default function localUnitTest() {
-  describe('localUnitTest', () => {
-    // Defines a test suite. Two parameters are supported: test suite name and test suite function.
-    beforeAll(() => {
-      // Presets an action, which is performed only once before all test cases of the test suite start.
-      // This API supports only one parameter: preset action function.
+export default function localUnitTest(): void {
+  describe('CompressionCalculator', () => {
+    it('keeps full-screen photos on the standard JPEG path', 0, () => {
+      const nineByTwenty = CompressionCalculator.calculateTarget(1080, 2400);
+      const eighteenByNine = CompressionCalculator.calculateTarget(1080, 2160);
+
+      expect(nineByTwenty.isLongImage).assertEqual(false);
+      expect(nineByTwenty.targetSizeKb === undefined).assertEqual(true);
+      expect(eighteenByNine.isLongImage).assertEqual(false);
+      expect(eighteenByNine.targetSizeKb === undefined).assertEqual(true);
     });
-    beforeEach(() => {
-      // Presets an action, which is performed before each unit test case starts.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: preset action function.
+
+    it('searches for a target size at and below the long-image boundary', 0, () => {
+      const boundary = CompressionCalculator.calculateTarget(1000, 2500);
+      const landscape = CompressionCalculator.calculateTarget(2500, 1000);
+      const screenshot = CompressionCalculator.calculateTarget(1000, 4000);
+
+      expect(boundary.isLongImage).assertEqual(true);
+      expect(boundary.targetSizeKb).assertEqual(275);
+      expect(landscape.isLongImage).assertEqual(true);
+      expect(landscape.targetSizeKb).assertEqual(275);
+      expect(screenshot.isLongImage).assertEqual(true);
+      expect(screenshot.targetSizeKb).assertEqual(100);
     });
-    afterEach(() => {
-      // Presets a clear action, which is performed after each unit test case ends.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: clear action function.
-    });
-    afterAll(() => {
-      // Presets a clear action, which is performed after all test cases of the test suite end.
-      // This API supports only one parameter: clear action function.
-    });
-    it('assertContain', 0, () => {
-      // Defines a test case. This API supports three parameters: test case name, filter parameter, and test case function.
-      let a = 'abc';
-      let b = 'b';
-      // Defines a variety of assertion methods, which are used to declare expected boolean conditions.
-      expect(a).assertContain(b);
-      expect(a).assertEqual(a);
+
+    it('returns a zero target for invalid image dimensions', 0, () => {
+      const zeroWidth = CompressionCalculator.calculateTarget(0, 100);
+      const invalidHeight = CompressionCalculator.calculateTarget(100, Number.NaN);
+      const infiniteWidth = CompressionCalculator.calculateTarget(Number.POSITIVE_INFINITY, 100);
+
+      expect(zeroWidth.width).assertEqual(0);
+      expect(invalidHeight.height).assertEqual(0);
+      expect(infiniteWidth.width).assertEqual(0);
     });
   });
 }

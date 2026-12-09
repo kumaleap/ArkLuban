@@ -4,8 +4,10 @@
  */
 
 import { fileIo } from '@kit.CoreFileKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import fs from '@ohos.file.fs';
 import { LogUtil } from './LogUtil';
+import { copyContents } from './LubanFileIO';
 import { FilterCollection, CompressionPredicate, LubanContext, PreprocessedImageFile } from './LubanTypes';
 
 /**
@@ -91,11 +93,10 @@ export class LubanUtils {
    * @returns 文件扩展名（小写）
    */
   static getFileExtension(filePath: string): string {
-    const normalizedPath = LubanUtils.stripQueryAndFragment(filePath);
-    const fileName = normalizedPath.split('/').pop() || '';
+    const fileName = LubanUtils.getFileName(filePath);
     const dotIndex = fileName.lastIndexOf('.');
 
-    if (dotIndex === -1 || dotIndex === fileName.length - 1) {
+    if (dotIndex <= 0 || dotIndex === fileName.length - 1) {
       return '';
     }
 
@@ -108,15 +109,25 @@ export class LubanUtils {
    * @returns 文件名
    */
   static getFileNameWithoutExtension(filePath: string): string {
-    const normalizedPath = LubanUtils.stripQueryAndFragment(filePath);
-    const fileName = filePath.length > 0 ? (normalizedPath.split('/').pop() || '') : '';
+    const fileName = LubanUtils.getFileName(filePath);
     const dotIndex = fileName.lastIndexOf('.');
 
-    if (dotIndex === -1) {
+    if (dotIndex <= 0) {
       return fileName || 'compressed';
     }
 
-    return fileName.substring(0, dotIndex) || 'compressed';
+    return fileName.substring(0, dotIndex);
+  }
+
+  private static getFileName(filePath: string): string {
+    if (LubanUtils.isUri(filePath)) {
+      const uriPath = LubanUtils.stripQueryAndFragment(filePath);
+      const authorityStart = uriPath.indexOf('://') + 3;
+      const lastSlash = uriPath.lastIndexOf('/');
+      return lastSlash >= authorityStart ? uriPath.substring(lastSlash + 1) : '';
+    }
+
+    return filePath.substring(filePath.lastIndexOf('/') + 1);
   }
 
   /**
@@ -140,24 +151,59 @@ export class LubanUtils {
   /**
    * 根据 MIME 格式获取推荐文件扩展名
    */
-  static getExtensionByMime(format: string): string {
-    if (format === 'image/png') {
-      return 'png';
+  static getExtensionByMime(format: string, fallback: string = 'jpg'): string {
+    const mime = format.split(';')[0].trim().toLowerCase();
+    switch (mime) {
+      case 'image/jpeg':
+      case 'image/jpg':
+      case 'image/pjpeg':
+        return 'jpg';
+      case 'image/png':
+      case 'image/x-png':
+      case 'image/apng':
+        return 'png';
+      case 'image/webp':
+        return 'webp';
+      case 'image/gif':
+        return 'gif';
+      case 'image/bmp':
+      case 'image/x-bmp':
+      case 'image/x-ms-bmp':
+        return 'bmp';
+      case 'image/heif':
+      case 'image/heif-sequence':
+        return 'heif';
+      case 'image/heic':
+      case 'image/heic-sequence':
+        return 'heic';
+      case 'image/avif':
+        return 'avif';
+      case 'image/ico':
+      case 'image/x-icon':
+      case 'image/vnd.microsoft.icon':
+        return 'ico';
+      case 'image/tiff':
+      case 'image/x-tiff':
+        return 'tiff';
+      case 'image/svg+xml':
+        return 'svg';
+      case 'image/dng':
+      case 'image/x-adobe-dng':
+        return 'dng';
+      default:
+        return fallback;
     }
-    if (format === 'image/webp') {
-      return 'webp';
-    }
-    return 'jpg';
   }
 
   /**
    * 替换文件扩展名
    */
   static replaceFileExtension(fileName: string, extension: string): string {
-    const normalizedName = LubanUtils.stripQueryAndFragment(fileName);
+    const normalizedName = LubanUtils.isUri(fileName) ? LubanUtils.stripQueryAndFragment(fileName) : fileName;
+    const baseNameStart = normalizedName.lastIndexOf('/') + 1;
     const dotIndex = normalizedName.lastIndexOf('.');
 
-    if (dotIndex === -1) {
+    if (dotIndex <= baseNameStart) {
       return `${normalizedName}.${extension}`;
     }
 
@@ -354,10 +400,11 @@ export class LubanUtils {
    */
   static readonly FILTERS: FilterCollection = {
     /**
-     * 只压缩图片文件
+     * 只压缩图片文件。没有扩展名的 URI 交给解码器验证。
      */
     IMAGES_ONLY: (path: string): boolean => {
-      return LubanUtils.isImage(path);
+      return LubanUtils.isImage(path) || (LubanUtils.isUri(path) &&
+        LubanUtils.getFileName(path) !== '' && LubanUtils.getFileExtension(path) === '');
     },
 
     /**
@@ -377,8 +424,12 @@ export class LubanUtils {
         if (LubanUtils.isUri(path)) {
           return true;
         }
-        const sizeKB = LubanUtils.getFileSizeInKBSync(path);
-        return sizeKB > minSizeKB;
+        try {
+          return fileIo.statSync(path).size > minSizeKB * 1024;
+        } catch (error) {
+          LogUtil.error('获取文件大小失败:', error);
+          return false;
+        }
       };
     },
 
@@ -490,46 +541,76 @@ export class LubanUtils {
    * @returns 复制后的文件路径
    */
   static async copyToTemp(srcFileUri: string, targetDir: string = "luban"): Promise<string> {
+    let stagingDir: string | undefined;
+    let stagingPath: string | undefined;
     try {
-      LogUtil.debug('📋 开始复制文件到临时目录...');
-      LogUtil.debug(`🔗 源文件URI: ${srcFileUri}`);
-
-      // 生成目标文件路径
-      const fileName = LubanUtils.generateTempFileName(srcFileUri);
-      const tempFilePath = LubanUtils.getTempDirPath(targetDir, fileName);
-      LogUtil.debug(`🎯 目标文件路径: ${tempFilePath}`);
-
-      // 打开源文件（只读）- 直接使用 URI
-      LogUtil.debug('🔓 打开源文件（使用URI）...');
-      const srcFile = await fs.open(srcFileUri, fs.OpenMode.READ_ONLY);
-
-      // 创建目标文件（读写+创建）
-      LogUtil.debug('📝 创建目标文件...');
-      const mode: number = fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE;
-      const destFile = await fs.open(tempFilePath, mode);
-
-      try {
-        // 复制文件内容
-        LogUtil.debug('📋 正在复制文件内容...');
-        await fs.copyFile(srcFile.fd, destFile.fd);
-        LogUtil.debug('✅ 文件复制成功!');
-
-        return tempFilePath;
-      } finally {
-        // 确保关闭文件描述符
+      let destinationDir = LubanUtils.getContext().tempDir;
+      if (targetDir.trim() !== '') {
+        destinationDir = LubanUtils.hasDirPath(targetDir) ? targetDir : `${destinationDir}/${targetDir}`;
         try {
-          await fs.close(srcFile.fd);
-          await fs.close(destFile.fd);
-          LogUtil.debug('🔒 文件描述符已关闭');
-        } catch (closeError) {
-          LogUtil.warn('⚠️ 关闭文件描述符时出现警告:', closeError);
+          await fileIo.mkdir(destinationDir, true);
+        } catch (error) {
+          if ((error as BusinessError).code !== 13900015 || !(await fileIo.stat(destinationDir)).isDirectory()) {
+            throw error as Error;
+          }
         }
       }
+
+      stagingDir = await fileIo.mkdtemp(`${destinationDir}/temp_XXXXXX`);
+      stagingPath = `${stagingDir}/source`;
+      const extension = LubanUtils.getFileExtension(srcFileUri) || 'tmp';
+      const tempFilePath = `${stagingDir}.${extension}`;
+      const source = await fileIo.open(srcFileUri, fileIo.OpenMode.READ_ONLY);
+      try {
+        const destination = await fileIo.open(stagingPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
+        let copied = false;
+        try {
+          await copyContents(source.fd, destination.fd);
+          copied = true;
+        } finally {
+          try {
+            await fileIo.close(destination);
+          } catch (closeError) {
+            if (copied) {
+              throw closeError as Error;
+            }
+            LogUtil.warn('关闭失败的临时副本失败:', closeError);
+          }
+        }
+      } finally {
+        try {
+          await fileIo.close(source);
+        } catch (closeError) {
+          LogUtil.warn('关闭临时副本的源文件失败:', closeError);
+        }
+      }
+
+      await fileIo.moveFile(stagingPath, tempFilePath, 1);
+      stagingPath = undefined;
+      return tempFilePath;
     } catch (error) {
-      LogUtil.error('❌ 复制文件到临时目录失败:', error);
+      LogUtil.error('复制文件到临时目录失败:', error);
       throw new Error(`复制文件到临时目录失败: ${error}`);
+    } finally {
+      if (stagingPath !== undefined) {
+        try {
+          await fileIo.unlink(stagingPath);
+        } catch (error) {
+          if ((error as BusinessError).code !== 13900002) {
+            LogUtil.warn('删除未完成的临时副本失败:', error);
+          }
+        }
+      }
+      if (stagingDir !== undefined) {
+        try {
+          await fileIo.rmdir(stagingDir);
+        } catch (error) {
+          LogUtil.warn('删除临时工作目录失败:', error);
+        }
+      }
     }
   }
+
 
   /**
    * @deprecated 请使用 copyToTemp 方法
@@ -538,20 +619,6 @@ export class LubanUtils {
   static async copyToCache(srcFileUri: string, targetDir: string = "luban_temp"): Promise<string> {
     LogUtil.warn('⚠️ copyToCache 方法已废弃，请使用 copyToTemp 方法');
     return await LubanUtils.copyToTemp(srcFileUri, targetDir);
-  }
-
-  /**
-   * 生成临时文件名
-   * @param originalPath 原文件路径
-   * @returns 生成的临时文件名
-   */
-  private static generateTempFileName(originalPath: string): string {
-    const extension = LubanUtils.getFileExtension(originalPath) || 'tmp';
-    const nameWithoutExt = LubanUtils.getFileNameWithoutExtension(originalPath);
-    const timestamp = Date.now();
-    const random = Math.floor(Math.random() * 1000);
-
-    return `temp_${nameWithoutExt}_${timestamp}_${random}.${extension}`;
   }
 
   /**

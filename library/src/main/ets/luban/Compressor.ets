@@ -1,10 +1,12 @@
 import { image } from '@kit.ImageKit';
 import { CompressFormat, CompressionTarget } from './LubanTypes';
+import { LogUtil } from './LogUtil';
 
 /**
  * ImagePacker 压缩策略，迁移 Android 当前非长图固定质量和长图目标体积搜索行为。
  */
 export class Compressor {
+  private static readonly TAG = 'Compressor';
   private static readonly DEFAULT_JPEG_QUALITY: number = 60;
   private static readonly LOW_QUALITY: number = 5;
   private static readonly HIGH_QUALITY: number = 95;
@@ -18,7 +20,7 @@ export class Compressor {
     const quality = fixedQuality !== undefined ? Compressor.normalizeQuality(fixedQuality) : undefined;
 
     if (format !== CompressFormat.JPEG) {
-      return await Compressor.packWithQuality(pixelMap, format, quality || Compressor.HIGH_QUALITY);
+      return await Compressor.packWithQuality(pixelMap, format, quality ?? Compressor.HIGH_QUALITY);
     }
 
     if (quality !== undefined) {
@@ -29,21 +31,20 @@ export class Compressor {
       return await Compressor.packWithQuality(pixelMap, format, Compressor.DEFAULT_JPEG_QUALITY);
     }
 
+    const targetSizeBytes = target.targetSizeKb * 1024;
     const testResult = await Compressor.packWithQuality(pixelMap, format, Compressor.HIGH_QUALITY);
-    if (testResult.byteLength / 1024 <= target.targetSizeKb) {
+    if (testResult.byteLength <= targetSizeBytes) {
       return testResult;
     }
 
-    let currentLow = Compressor.LOW_QUALITY;
-    let currentHigh = Compressor.HIGH_QUALITY;
+    let currentLow = Compressor.LOW_QUALITY + 1;
+    let currentHigh = Compressor.HIGH_QUALITY - 1;
     let bestData: ArrayBuffer | undefined = undefined;
 
     while (currentLow <= currentHigh) {
       const mid = Math.floor((currentLow + currentHigh) / 2);
       const compressed = await Compressor.packWithQuality(pixelMap, format, mid);
-      const currentSizeKb = compressed.byteLength / 1024;
-
-      if (currentSizeKb <= target.targetSizeKb) {
+      if (compressed.byteLength <= targetSizeBytes) {
         bestData = compressed;
         currentLow = mid + 1;
       } else {
@@ -65,11 +66,17 @@ export class Compressor {
         format: format,
         quality: quality
       };
-      return await imagePackerApi.packToData(pixelMap, packOpts);
+      // 使用 API 12 支持的编码接口。
+      return await imagePackerApi.packing(pixelMap, packOpts);
     } catch (error) {
-      throw new Error(`图片编码失败: ${(error as Error).message}`);
+      const message = typeof error === 'string' ? error : (error as Error).message;
+      throw new Error(`图片编码失败: ${message}`);
     } finally {
-      imagePackerApi.release();
+      try {
+        await imagePackerApi.release();
+      } catch (releaseError) {
+        LogUtil.warn(Compressor.TAG, `释放 ImagePacker 失败: ${(releaseError as Error).message}`);
+      }
     }
   }
 

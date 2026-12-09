@@ -1,185 +1,177 @@
-/**
- * Luban 压缩引擎核心实现
- * 基于微信朋友圈压缩算法的鸿蒙版本
- */
-
 import { image } from '@kit.ImageKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { CompressFormat, CompressResult } from './LubanTypes';
+import { CompressFormat, CompressResult, CompressionTarget } from './LubanTypes';
 import { LubanUtils } from './LubanUtils';
 import { LogUtil } from './LogUtil';
 import { CompressionCalculator } from './CompressionCalculator';
 import { Compressor } from './Compressor';
 import { ImageLoader } from './ImageLoader';
+import { LubanOutput, OutputSource } from './LubanOutput';
 
-/**
- * 压缩引擎类
- */
+interface CompressionInput {
+  file: fileIo.File;
+  stat: fileIo.Stat;
+  source: image.ImageSource;
+  target: CompressionTarget;
+  mimeType: string;
+  pixelMap?: image.PixelMap;
+}
+
 export class LubanEngine {
   private static readonly TAG = 'LubanEngine';
 
-  /**
-   * 压缩单张图片
-   * @param sourcePath 源图片路径
-   * @param targetPath 目标路径
-   * @param focusAlpha 是否保留透明通道
-   * @returns 压缩结果
-   */
   static async compressSingle(
     sourcePath: string,
     targetPath: string,
     focusAlpha: boolean = false,
     ignoreBy: number = 100,
-    quality?: number
+    quality?: number,
+    batchPaths?: Set<string>
   ): Promise<CompressResult> {
-    let sourceFd: number | undefined = undefined;
-    let targetFd: number | undefined = undefined;
-    let pixelMap: image.PixelMap | undefined = undefined;
-    let imageSource: image.ImageSource | undefined = undefined;
-
+    let input: CompressionInput | undefined;
+    let tempPath: string | undefined;
     try {
-      // 0. 获取原始文件大小
-      const originalSize = await LubanUtils.getFileSizeInBytes(sourcePath);
-      LogUtil.debug(`📏 原始文件大小: ${originalSize} 字节`);
-
-      // 1. 读取原图信息（sourcePath 必须是可访问的普通路径）
-      const sourceFile = fileIo.openSync(sourcePath, fileIo.OpenMode.READ_ONLY);
-      sourceFd = sourceFile.fd;
-
-      // 2. 创建图片源
-      imageSource = image.createImageSource(sourceFd);
-      const imageInfo = await ImageLoader.getImageInfo(imageSource);
-
-      // 3. 计算压缩后的尺寸
-      const compressTarget = CompressionCalculator.calculateTarget(imageInfo.size.width, imageInfo.size.height);
-
-      // 4. 判断是否需要压缩
-      if (!LubanEngine.needCompress(originalSize, compressTarget.width, compressTarget.height, ignoreBy)) {
-        // 不需要压缩，直接复制文件
-        const copyTargetPath = LubanEngine.resolveCopyTargetPath(sourcePath, targetPath);
-        fileIo.copyFileSync(sourcePath, copyTargetPath);
-        const copiedSize = fileIo.statSync(copyTargetPath).size;
-
-        const result: CompressResult = {
-          success: true,
-          sourcePath: sourcePath,
-          filePath: copyTargetPath,
-          originalSize: originalSize,
-          compressedSize: copiedSize
-        };
-        return result;
+      const sourceIsUri = LubanUtils.isUri(sourcePath);
+      if (!targetPath.trim() || targetPath.endsWith('/') || LubanUtils.isUri(targetPath)) {
+        throw new Error('压缩目标必须是应用可写的普通文件路径');
+      }
+      if (sourcePath === targetPath) {
+        throw new Error('压缩目标与原图是同一个文件');
       }
 
-      // 5. 解码图片并应用 EXIF 方向
-      const loadedImage = await ImageLoader.load(imageSource, compressTarget, imageInfo);
-      pixelMap = loadedImage.pixelMap;
-
-      // 6. 设置打包选项
-      const format = LubanEngine.getCompressFormat(sourcePath, focusAlpha);
-
-      // 7. 压缩并打包
-      const compressedData = await Compressor.compress(pixelMap, format, compressTarget, quality);
-
-      if (compressedData.byteLength >= originalSize) {
-        const copyTargetPath = LubanEngine.resolveCopyTargetPath(sourcePath, targetPath);
-        fileIo.copyFileSync(sourcePath, copyTargetPath);
-        const copiedSize = fileIo.statSync(copyTargetPath).size;
-        const copiedResult: CompressResult = {
-          success: true,
-          sourcePath: sourcePath,
-          filePath: copyTargetPath,
-          originalSize: originalSize,
-          compressedSize: copiedSize
-        };
-        return copiedResult;
+      let originalInode: bigint | undefined;
+      try {
+        input = await LubanEngine.openInput(sourcePath, ignoreBy, sourceIsUri, (inode: bigint): void => {
+          originalInode = inode;
+        });
+      } catch (error) {
+        if (!sourceIsUri) {
+          throw error as Error;
+        }
+        tempPath = await LubanUtils.copyToTemp(sourcePath);
+        input = await LubanEngine.openInput(tempPath, ignoreBy);
       }
 
-      // 8. 写入目标文件
-      const targetFile = fileIo.openSync(targetPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
-      targetFd = targetFile.fd;
-      const writeLen = fileIo.writeSync(targetFd, compressedData);
+      let compressedData: ArrayBuffer | undefined;
+      const format = LubanEngine.getCompressFormat(sourcePath, focusAlpha, input.mimeType);
+      if (input.pixelMap !== undefined) {
+        try {
+          const data = await Compressor.compress(input.pixelMap, format, input.target, quality);
+          if (data.byteLength === 0) {
+            throw new Error('图片编码未生成数据');
+          }
+          if (data.byteLength < input.stat.size) {
+            compressedData = data;
+          }
+        } finally {
+          await LubanEngine.releasePixelMap(input.pixelMap);
+        }
+      }
 
-      const result: CompressResult = {
+      const extension = compressedData === undefined
+        ? LubanUtils.getExtensionByMime(input.mimeType, LubanUtils.getFileExtension(sourcePath) || 'img')
+        : LubanUtils.getExtensionByMime(format);
+      const filePath = LubanEngine.resolveTargetPath(targetPath, extension);
+      const outputSource: OutputSource = {
+        fd: input.file.fd,
+        size: input.stat.size,
+        inode: originalInode ?? input.stat.ino,
+        isUri: sourceIsUri && tempPath === undefined
+      };
+      const compressedSize = await LubanOutput.save(filePath, outputSource, compressedData, batchPaths);
+      return {
         success: true,
         sourcePath: sourcePath,
-        filePath: targetPath,
-        originalSize: originalSize,
-        compressedSize: writeLen
+        filePath: filePath,
+        originalSize: input.stat.size,
+        compressedSize: compressedSize
       };
-      return result;
-
     } catch (error) {
-      const err = error as Error;
-      LogUtil.error(LubanEngine.TAG, `压缩失败: ${err.message}`);
-      const result: CompressResult = {
-        success: false,
-        sourcePath: sourcePath,
-        error: err
-      };
-      return result;
+      const failure = error as Error;
+      LogUtil.error(LubanEngine.TAG, `压缩失败: ${failure.message}`);
+      return { success: false, sourcePath: sourcePath, error: failure };
     } finally {
-      if (targetFd !== undefined) {
-        try {
-          fileIo.closeSync(targetFd);
-        } catch (closeError) {
-          LogUtil.warn(LubanEngine.TAG, `关闭目标文件失败: ${(closeError as Error).message}`);
-        }
+      if (input !== undefined) {
+        await LubanEngine.closeInput(input.file, input.source);
       }
-
-      if (pixelMap !== undefined) {
+      if (tempPath !== undefined) {
         try {
-          pixelMap.release();
-        } catch (releaseError) {
-          LogUtil.warn(LubanEngine.TAG, `释放 PixelMap 失败: ${(releaseError as Error).message}`);
-        }
-      }
-
-      if (imageSource !== undefined) {
-        try {
-          await imageSource.release();
-        } catch (releaseError) {
-          LogUtil.warn(LubanEngine.TAG, `释放 ImageSource 失败: ${(releaseError as Error).message}`);
-        }
-      }
-
-      if (sourceFd !== undefined) {
-        try {
-          fileIo.closeSync(sourceFd);
-        } catch (closeError) {
-          LogUtil.warn(LubanEngine.TAG, `关闭源文件失败: ${(closeError as Error).message}`);
+          await fileIo.unlink(tempPath);
+        } catch (error) {
+          LogUtil.warn(LubanEngine.TAG, '清理源图临时文件失败', error);
         }
       }
     }
   }
 
-  /**
-   * 判断是否需要压缩
-   * @param fileSize 文件大小（字节）
-   * @param width 宽度
-   * @param height 高度
-   * @returns 是否需要压缩
-   */
-  private static needCompress(fileSize: number, width: number, height: number, ignoreBy: number = 100): boolean {
-    // 小于 100KB 的图片不压缩
-    if (fileSize < ignoreBy * 1024) {
-      return false;
-    }
+  private static async openInput(
+    path: string,
+    ignoreBy: number,
+    isUri: boolean = false,
+    recordInode?: (inode: bigint) => void
+  ): Promise<CompressionInput> {
+    const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+    const fd = file.fd;
+    let source: image.ImageSource | undefined;
+    try {
+      const stat = await fileIo.stat(fd);
+      if (!stat.isFile()) {
+        throw new Error('输入不是可定位的图片文件');
+      }
+      recordInode?.(stat.ino);
+      if (stat.size <= 0) {
+        throw new Error('无法读取图片文件大小');
+      }
+      if (isUri) {
+        fileIo.lseek(fd, 0, fileIo.WhenceType.SEEK_SET);
+      }
 
-    // 像素小于 32万的图片不压缩
-    if (width * height < 320000) {
-      return false;
-    }
+      source = image.createImageSource(fd);
+      const info = await ImageLoader.getImageInfo(source);
+      const target = CompressionCalculator.calculateTarget(info.size.width, info.size.height);
+      if (target.width <= 0 || target.height <= 0) {
+        throw new Error('无效的图片尺寸');
+      }
 
-    return true;
+      const threshold = Number.isFinite(ignoreBy) ? Math.max(0, ignoreBy) : 100;
+      const needsCompression = stat.size >= threshold * 1024 && target.width * target.height >= 320000;
+      const pixelMap = needsCompression ? (await ImageLoader.load(source, target, info)).pixelMap : undefined;
+      return { file: file, stat: stat, source: source, target: target, mimeType: info.mimeType || '', pixelMap: pixelMap };
+    } catch (error) {
+      await LubanEngine.closeInput(file, source);
+      throw error as Error;
+    }
   }
 
-  static getCompressFormat(sourcePath: string, focusAlpha: boolean): string {
-    const extension = LubanUtils.getFileExtension(sourcePath);
+  private static async closeInput(file: fileIo.File, source?: image.ImageSource): Promise<void> {
+    try {
+      await source?.release();
+    } catch (error) {
+      LogUtil.warn(LubanEngine.TAG, '释放 ImageSource 失败', error);
+    } finally {
+      try {
+        await fileIo.close(file);
+      } catch (error) {
+        LogUtil.warn(LubanEngine.TAG, '关闭源图文件失败', error);
+      }
+    }
+  }
 
+  private static async releasePixelMap(pixelMap: image.PixelMap): Promise<void> {
+    try {
+      await pixelMap.release();
+    } catch (error) {
+      LogUtil.warn(LubanEngine.TAG, '释放 PixelMap 失败', error);
+    }
+  }
+
+  static getCompressFormat(sourcePath: string, focusAlpha: boolean, mimeType?: string): string {
+    const extension = mimeType
+      ? LubanUtils.getExtensionByMime(mimeType, '')
+      : LubanUtils.getFileExtension(sourcePath);
     if (focusAlpha && (extension === 'png' || extension === 'webp')) {
       return extension === 'webp' ? CompressFormat.WEBP : CompressFormat.PNG;
     }
-
     return CompressFormat.JPEG;
   }
 
@@ -187,38 +179,17 @@ export class LubanEngine {
     return LubanUtils.getExtensionByMime(LubanEngine.getCompressFormat(sourcePath, focusAlpha));
   }
 
-  private static resolveCopyTargetPath(sourcePath: string, targetPath: string): string {
-    const sourceExtension = LubanUtils.getFileExtension(sourcePath);
-    if (!sourceExtension) {
+  private static resolveTargetPath(targetPath: string, extension: string): string {
+    const current = LubanUtils.getFileExtension(targetPath);
+    if (current === extension || (extension === 'jpg' && current === 'jpeg')) {
       return targetPath;
     }
-
-    const targetExtension = LubanUtils.getFileExtension(targetPath);
-    if (targetExtension === sourceExtension) {
-      return targetPath;
-    }
-
-    return LubanUtils.replaceFileExtension(targetPath, sourceExtension);
+    return LubanUtils.replaceFileExtension(targetPath, extension);
   }
 
-  /**
-   * 生成压缩后的文件名
-   * @param originalPath 原文件路径
-   * @param targetDir 目标目录
-   * @param customName 自定义名称
-   * @returns 目标文件路径
-   */
-  static generateCompressedFileName(
-    originalPath: string,
-    targetDir: string,
-    customName?: string
-  ): string {
-    if (customName) {
-      return `${targetDir}/${customName}`;
-    }
-
-    const extension = LubanEngine.getOutputExtension(originalPath, false);
-    const fileName = LubanUtils.generateOutputFileName(originalPath, extension);
-    return `${targetDir}/${fileName}`;
+  static generateCompressedFileName(originalPath: string, targetDir: string, customName?: string): string {
+    const fileName = customName || LubanUtils.generateOutputFileName(originalPath, 'jpg');
+    const directory = targetDir.endsWith('/') ? targetDir : `${targetDir}/`;
+    return `${directory}${fileName}`;
   }
-} 
+}

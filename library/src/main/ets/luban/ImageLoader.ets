@@ -28,25 +28,28 @@ export class ImageLoader {
   ): Promise<LoadedImageData> {
     const imageInfo = sourceInfo !== undefined ? sourceInfo : await imageSource.getImageInfo();
     const orientation = await ImageLoader.getOrientation(imageSource);
+    const transform = ImageLoader.getOrientationTransform(orientation);
 
     const decodingOptions: image.DecodingOptions = {
       desiredSize: {
         width: target.width,
         height: target.height
       },
-      desiredRegion: {
-        x: 0,
-        y: 0,
-        size: {
-          width: imageInfo.size.width,
-          height: imageInfo.size.height
-        }
-      },
+      editable: transform.flipHorizontal || transform.flipVertical || transform.rotateDegrees !== 0,
       desiredPixelFormat: image.PixelMapFormat.RGBA_8888
     };
 
     const pixelMap = await imageSource.createPixelMap(decodingOptions);
-    await ImageLoader.applyOrientation(pixelMap, orientation);
+    try {
+      await ImageLoader.applyOrientation(pixelMap, transform);
+    } catch (error) {
+      try {
+        await pixelMap.release();
+      } catch (releaseError) {
+        LogUtil.warn(ImageLoader.TAG, `释放 PixelMap 失败: ${(releaseError as Error).message}`);
+      }
+      throw error as Error;
+    }
 
     return {
       pixelMap: pixelMap,
@@ -67,9 +70,7 @@ export class ImageLoader {
     }
   }
 
-  private static async applyOrientation(pixelMap: image.PixelMap, orientation: string): Promise<void> {
-    const transform = ImageLoader.getOrientationTransform(orientation);
-
+  private static async applyOrientation(pixelMap: image.PixelMap, transform: ImageOrientationTransform): Promise<void> {
     if (transform.flipHorizontal || transform.flipVertical) {
       await pixelMap.flip(transform.flipHorizontal, transform.flipVertical);
     }

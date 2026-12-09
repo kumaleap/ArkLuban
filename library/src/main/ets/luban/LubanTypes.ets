@@ -29,6 +29,7 @@ export interface CompressionTarget {
  */
 export interface CompressOptions {
   focusAlpha?: boolean;
+  /** 以 KiB 为单位的忽略阈值，0 表示关闭体积阈值。 */
   ignoreBy?: number;
   /**
    * JPEG 压缩质量，建议范围 5-95；越高越清晰，文件也越大。
@@ -173,7 +174,7 @@ export interface CompressResult {
   sourcePath?: string;
 
   /**
-   * 压缩后的文件路径
+   * 实际写入的文件路径，扩展名根据输出格式确定。
    */
   filePath?: string;
 

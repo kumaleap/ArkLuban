@@ -25,7 +25,7 @@ ArkLuban 是参考 [Luban Android 版本](https://github.com/Curzibn/Luban) 和�
 
 - 基于 Luban 压缩思路，按图片尺寸和体积计算目标压缩参数
 - 支持普通文件路径、`file://`、`content://`、`datashare://` 等 URI 输入
-- 支持 EXIF 方向读取和旋转修正
+- 支持 EXIF 方向读取、旋转和镜像修正
 - 支持批量压缩，并可通过 `setMaxConcurrency()` 控制并发数
 - 支持 `setQuality()` / `quality` 调整 JPEG 清晰度和体积
 - 支持 PNG / WebP 透明通道保留
@@ -33,6 +33,8 @@ ArkLuban 是参考 [Luban Android 版本](https://github.com/Curzibn/Luban) 和�
 - 小图或压缩后不更小的图片会复制原图作为成功结果，避免输出文件变大
 
 ## 安装
+
+要求 HarmonyOS 5.0.0（API 12）及以上。
 
 ```bash
 ohpm install @ark/luban
@@ -57,7 +59,7 @@ export default class EntryAbility extends UIAbility {
 
 ### 获取压缩文件路径
 
-`.get()` 返回成功文件路径数组；如果任意一张图片失败，会直接抛出错误。
+`.get()` 在批次完成后返回文件路径数组。如果有图片失败，Promise 会以按输入顺序遇到的第一个错误拒绝。
 
 ```typescript
 import { Luban } from '@ark/luban';
@@ -98,7 +100,7 @@ async function compressBatch(paths: string[]) {
 
 ### 回调模式
 
-`.launch()` 适合已经接入回调式流程的场景。
+`.launch()` 开始时调用 `onStart`，等待整批处理结束后按输入顺序调用 `onSuccess` 或 `onError`。
 
 ```typescript
 import { Luban } from '@ark/luban';
@@ -119,11 +121,12 @@ Luban.with(['/path/to/image1.jpg', '/path/to/image2.png'])
 
 | 方法 | 返回值 | 失败行为 | 适用场景 |
 | --- | --- | --- | --- |
-| `.get()` | `Promise<string[]>` | 任意一张失败就抛出错误，不返回失败项 | 全部成功才继续后续流程 |
-| `.getResults()` | `Promise<CompressResult[]>` | 每张图片都有独立结果，失败项保留在数组中 | 批量压缩、需要定位失败图片 |
+| `.get()` | `Promise<string[]>` | 批次完成后抛出按输入顺序遇到的第一个错误 | 全部成功才继续后续流程 |
+| `.getResults()` | `Promise<CompressResult[]>` | 逐项返回成功或失败，包括目标目录准备失败 | 批量压缩、需要定位失败图片 |
 | `.launch()` | `Promise<void>` | 通过 `onSuccess` / `onError` 回调通知 | 回调式业务流程 |
+| `Luban.compress()` | `Promise<CompressResult>` | 读取源文件或 URI、解码、准备目录和写入失败均返回失败结果 | 快速压缩单张图片 |
 
-`getResults()` 的结果只对应实际进入压缩流程的输入。如果配置了 `filter`，被过滤掉的图片不会出现在结果数组中。
+`getResults()` 按输入顺序返回通过过滤的图片。自定义 `filter` 抛出异常时，批次的 Promise 会拒绝。
 
 `CompressResult` 结构如下：
 
@@ -140,9 +143,9 @@ interface CompressResult {
 
 说明：
 
-- `sourcePath` 是原始输入路径或 URI，失败时也会尽量保留，便于定位问题图片。
-- `filePath` 是输出文件路径，仅成功时有值。
-- 小于 `ignoreBy` 的图片会复制原图作为成功结果。
+- `sourcePath` 是原始输入路径或 URI，失败时可用于定位该项。
+- `filePath` 是成功写入的实际输出路径。库按写入的编码或识别出的原图格式确定后缀。指定 `targetPath` 或 `onRename` 后也应通过返回的路径读取输出。
+- 原图体积低于 `ignoreBy` 或计算后的目标像素数低于 32 万时，会复制原图作为成功结果。
 - 压缩后如果不比原图更小，也会复制原图作为成功结果。
 
 ## 详细 API
@@ -162,7 +165,7 @@ const batch = Luban.with([
 
 ### `Luban.compress(sourcePath: string, targetPath?: string, options?: CompressOptions): Promise<CompressResult>`
 
-快速压缩单张图片。
+快速压缩单张图片。省略 `targetPath` 时输出到当前 HAP 的 `cacheDir/luban`。也可以传入完整文件路径或仅传入文件名。
 
 ```typescript
 const result = await Luban.compress(
@@ -177,6 +180,8 @@ const result = await Luban.compress(
 
 if (result.success) {
   console.log(result.filePath);
+} else {
+  console.error(result.sourcePath, result.error?.message);
 }
 ```
 
@@ -190,24 +195,21 @@ Luban.with(paths)
   .setQuality(82)
   .setTargetDir('/output/dir')
   .setMaxConcurrency(3)
-  .onRename((sourcePath) => {
-    return `compressed_${Date.now()}.jpg`;
-  })
   .get();
 ```
 
 | 方法 | 说明 |
 | --- | --- |
 | `filter(predicate)` | 自定义过滤条件，返回 `false` 的输入不会进入结果数组 |
-| `ignoreBy(sizeInKB)` | 小于该体积的图片直接复制，默认 `100` KB |
+| `ignoreBy(sizeInKB)` | 默认 `100` KB。设为 `0` 可关闭体积阈值，仍保留 32 万目标像素的原图复制规则 |
 | `setFocusAlpha(focusAlpha)` | 是否保留透明通道，适合 PNG / WebP |
 | `setQuality(quality)` | 设置 JPEG 质量，建议 `75-85` 起步 |
-| `setTargetDir(targetDir)` | 设置输出目录，不设置时使用默认目录 |
+| `setTargetDir(targetDir)` | 设置输出目录，默认为应用级 `filesDir/luban` |
 | `setMaxConcurrency(count)` | 设置批量压缩并发数，默认 `3` |
 | `onStart(callback)` | 压缩开始回调 |
 | `onSuccess(callback)` | 单张图片成功回调 |
 | `onError(callback)` | 单张图片或整体流程错误回调 |
-| `onRename(callback)` | 自定义输出文件名 |
+| `onRename(callback)` | 返回文件名。同一批次内目标路径冲突会产生失败结果 |
 
 ### 过滤器
 
@@ -221,10 +223,10 @@ Luban.with(paths)
 
 内置过滤器：
 
-- `LubanUtils.FILTERS.IMAGES_ONLY`：只保留支持的图片格式。
-- `LubanUtils.FILTERS.EXCLUDE_GIF`：保留图片但排除 GIF。
-- `LubanUtils.FILTERS.MIN_SIZE(sizeInKB)`：只保留大于指定体积的图片。
-- `LubanUtils.FILTERS.DEFAULT(sizeInKB = 100)`：排除 GIF，并只保留大于指定体积的图片。
+- `LubanUtils.FILTERS.IMAGES_ONLY`：按扩展名筛选支持的图片。无扩展名的 URI 会交给压缩入口验证。
+- `LubanUtils.FILTERS.EXCLUDE_GIF`：按扩展名保留支持的图片并排除 GIF。
+- `LubanUtils.FILTERS.MIN_SIZE(sizeInKB)`：按原始字节数筛选大于指定体积的普通文件。URI 会通过此同步过滤器。
+- `LubanUtils.FILTERS.DEFAULT(sizeInKB = 100)`：组合 `EXCLUDE_GIF` 和 `MIN_SIZE`。
 
 自定义过滤器：
 
@@ -256,7 +258,7 @@ LubanUtils.calculateCompressionRatio(originalSize, compressedSize);
 
 ### 调整清晰度
 
-默认 JPEG 质量偏体积优先。如果压缩后感觉发糊，可以提高质量值。`quality` 会被限制在 `5-95` 范围内，数值越高越清晰，输出文件也越大。
+普通图片的默认 JPEG 质量是 `60`。短边与长边之比不超过 `0.4` 的图片按长图处理，默认根据目标体积搜索 JPEG 质量。使用 `setQuality()` 或 `quality` 可指定固定质量，范围为 `5-95`。
 
 建议：
 
@@ -333,37 +335,36 @@ await Luban.with('/path/to/transparent.png')
 
 ### 自定义输出文件名
 
+重命名回调接收原始路径或 URI，可以只返回主文件名。最终后缀以实际输出为准。
+
 ```typescript
+const batchTime = Date.now();
+let nextImage = 1;
 await Luban.with(paths)
-  .onRename((sourcePath) => {
-    const original = sourcePath.split('/').pop() || 'image.jpg';
-    return `compressed_${Date.now()}_${original}`;
-  })
+  .onRename(() => `compressed_${batchTime}_${nextImage++}`)
   .get();
 ```
 
 ### 清理缓存
 
-URI 输入在压缩过程中产生的内部临时文件会在单次压缩结束后自动清理。一般业务不需要手动清理。
+对于已授权的 URI，库优先直接通过文件描述符读取图片。遇到直接读取或解码不兼容时会尝试创建临时副本，并在处理结束后清理。
 
-如果你把输出目录放在默认缓存目录，并且确认输出文件已经上传、复制或不再使用，可以按需清理：
+`LubanUtils.cleanTempCache()` 默认清理当前 HAP 下的 `tempDir/luban` 和旧版 `cacheDir/luban_temp`。输出文件由调用方在用完后按返回的 `filePath` 管理。
 
 ```typescript
 const removedCount = LubanUtils.cleanTempCache();
 console.log('清理文件数量:', removedCount);
 ```
 
-不要在每张图片的 `onSuccess` 中立即清理缓存，否则可能影响后续展示、上传或业务读取输出文件。
-
 ## 常见问题
 
 ### Q: 批量压缩 10 张，其中 1 张失败，`.get()` 返回什么？
 
-`.get()` 会抛出错误，不会返回成功 9 张的数组，也不会把失败项放进数组。需要保留每张图片状态时，请使用 `.getResults()`。
+`.get()` 会在批次完成后抛出错误。使用 `.getResults()` 可以同时获得 9 项成功结果和 1 项失败结果。
 
 ### Q: 为什么我测试时一直是成功，拿不到失败项？
 
-小图直接复制原图会返回成功；压缩后不比原图小，也会复制原图返回成功。只有源文件不可读、解码失败、目录创建失败、写入失败等情况才算失败。
+通过图片校验后，体积或目标像素低于阈值的图片会直接复制。编码结果达到或超过原图体积时也会复制原图。两种情况都会返回成功和复制后的路径。
 
 ### Q: 压缩后图片发糊怎么办？
 
@@ -383,7 +384,7 @@ await Luban.with(paths)
 
 ### Q: 什么时候需要 `LubanUtils.setContext()`？
 
-建议应用启动时始终初始化一次。默认输出目录、URI 临时文件复制、缓存目录和临时目录相关能力都依赖 `Context`。
+应用启动时初始化一次可使用默认输出目录、URI 临时副本以及缓存和临时目录工具。
 
 ## 许可证
 

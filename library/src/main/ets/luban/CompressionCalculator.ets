@@ -11,7 +11,7 @@ export class CompressionCalculator {
   private static readonly CAP_PIXELS: number = 10240000;
 
   static calculateTarget(width: number, height: number): CompressionTarget {
-    if (width <= 0 || height <= 0) {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
       return {
         width: 0,
         height: 0,
@@ -78,7 +78,7 @@ export class CompressionCalculator {
       estimatedSize = Math.max(estimatedSize, 250);
     }
 
-    const isLongImage = ratio <= 0.5;
+    const isLongImage = ratio <= CompressionCalculator.WALL_RATIO;
     const result: CompressionTarget = {
       width: finalWidth,
       height: finalHeight,

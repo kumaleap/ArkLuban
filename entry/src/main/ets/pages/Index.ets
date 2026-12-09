@@ -250,8 +250,8 @@ struct Index {
    */
   private async selectMultipleImagesAndCompress() {
     try {
-      this.isCompressing = true
       this.clearResult()
+      this.isCompressing = true
       console.log('🔍 使用 PhotoHelper 选择多张图片...');
       const selectedImageUris = await PhotoHelper.selectMultiple(5, true, true);
 
@@ -269,54 +269,45 @@ struct Index {
     }
   }
 
-  private async displayBatchResult(imageUris: Array<string>, index: number, filePath: string) {
-    try {
-      const firstImageUri = imageUris[index];
-      const firstImageOriginalSize = await LubanUtils.getFileSizeInBytes(firstImageUri);
-      const compressedSize = fileIo.statSync(filePath).size;
-      const ratio = LubanUtils.calculateCompressionRatio(firstImageOriginalSize, compressedSize);
-      this.cardList.push({
-        originalPath: firstImageUri,
-        compressedPath: filePath,
-        originalSize: firstImageOriginalSize,
-        compressedSize: compressedSize,
-        compressionRatio: ratio,
-        imageWidth: 0,
-        imageHeight: 0
-      })
-    } catch (error) {
-      console.error("displayBatchResult error", error)
-    }
-  }
-
   /**
    * 处理批量图片压缩
    */
   private async processBatchCompression(imageUris: Array<string>) {
     try {
-      let index = 0;
-      // 执行批量压缩
-      await Luban.with(imageUris)
+      console.log(`🚀 批量压缩开始 - 共 ${imageUris.length} 张图片`);
+      const results = await Luban.with(imageUris)
         .ignoreBy(50)
         .setFocusAlpha(false)
         .filter(LubanUtils.FILTERS.EXCLUDE_GIF)
-        .onStart(() => {
-          console.log(`🚀 批量压缩开始 - 共 ${imageUris.length} 张图片`);
-        })
-        .onSuccess((filePath: string) => {
-          this.displayBatchResult(imageUris, index, filePath)
-          index++
-        })
-        .onError((error: Error) => {
-          index++
-          console.error(`❌ 批量压缩失败:`, error.message);
-          this.handleCompressError(error);
-        })
-        .launch();
-      this.isCompressing = false;
+        .getResults();
+
+      if (results.length === 0) {
+        throw new Error('没有需要压缩的文件');
+      }
+
+      for (const result of results) {
+        const originalPath = result.sourcePath;
+        const compressedPath = result.filePath;
+        const originalSize = result.originalSize;
+        const compressedSize = result.compressedSize;
+        if (!result.success || !originalPath || !compressedPath ||
+          originalSize === undefined || compressedSize === undefined) {
+          this.handleCompressError(result.error ?? new Error('压缩结果缺少文件信息'));
+          continue;
+        }
+
+        this.cardList.push({
+          originalPath: originalPath,
+          compressedPath: compressedPath,
+          originalSize: originalSize,
+          compressedSize: compressedSize,
+          compressionRatio: LubanUtils.calculateCompressionRatio(originalSize, compressedSize)
+        });
+      }
     } catch (error) {
-      this.isCompressing = false;
       this.handleCompressError(error as Error);
+    } finally {
+      this.isCompressing = false;
     }
   }
 
