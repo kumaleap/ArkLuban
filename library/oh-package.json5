@@ -3,7 +3,10 @@
   "version": "1.1.0",
   "description": "HarmonyOS ArkTS 图片压缩库，参考 Luban 压缩策略，支持批量压缩、URI 预处理、EXIF 方向处理和 JPEG 质量调节",
   "main": "Index.ets",
-  "author": "ark",
+  "author": {
+    "name": "ark",
+    "url": "https://github.com/kumaleap"
+  },
   "license": "Apache-2.0",
   "repository": "https://github.com/kumaleap/ArkLuban.git",
   "keywords": [
