@@ -3,12 +3,14 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { LogUtil } from './LogUtil';
 import { copyContents, writeAll } from './LubanFileIO';
 import { LubanUtils } from './LubanUtils';
+import { JpegCopyValidator } from './JpegCopyValidator';
 
 export interface OutputSource {
   fd: number;
   size: number;
   inode: bigint;
   isUri: boolean;
+  isJpeg: boolean;
 }
 
 export class LubanBatchOutputs {
@@ -116,7 +118,13 @@ export class LubanOutput {
 
       if (data === undefined) {
         fileIo.lseek(source.fd, 0, fileIo.WhenceType.SEEK_SET);
-        if (source.isUri) {
+        if (source.isJpeg) {
+          const validator = new JpegCopyValidator();
+          await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => {
+            return copyContents(source.fd, fd, (bytes: Uint8Array): void => validator.consume(bytes), source.size);
+          });
+          validator.finish();
+        } else if (source.isUri) {
           await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => copyContents(source.fd, fd));
         } else {
           await fileIo.copyFile(source.fd, stagedPath);

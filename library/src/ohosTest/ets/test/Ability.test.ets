@@ -15,7 +15,7 @@ async function writeFixture(path: string, bytes: ArrayBuffer): Promise<void> {
   }
 }
 
-async function createPng(red: number = 255): Promise<ArrayBuffer> {
+async function createFixture(format: string, red: number = 255): Promise<ArrayBuffer> {
   const colors = new Uint8Array([red, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255]);
   const pixelMap = await image.createPixelMap(colors.buffer, {
     size: { width: 2, height: 2 },
@@ -23,16 +23,32 @@ async function createPng(red: number = 255): Promise<ArrayBuffer> {
     pixelFormat: image.PixelMapFormat.RGBA_8888,
     alphaType: image.AlphaType.UNPREMUL
   });
-  const packer = image.createImagePacker();
   try {
-    return await packer.packing(pixelMap, { format: 'image/png', quality: 95 });
-  } finally {
+    const packer = image.createImagePacker();
     try {
-      await packer.release();
+      return await packer.packing(pixelMap, { format: format, quality: 95 });
     } finally {
-      await pixelMap.release();
+      await packer.release();
     }
+  } finally {
+    await pixelMap.release();
   }
+}
+
+function truncateJpeg(jpeg: ArrayBuffer): ArrayBuffer {
+  const original = new Uint8Array(jpeg);
+  if (original[original.length - 2] !== 0xff || original[original.length - 1] !== 0xd9) {
+    throw new Error('测试 JPEG 缺少预期的结束标记');
+  }
+
+  // APP2 中的 FF D9 不能充当外层 JPEG 的结束标记。
+  const appSegment = new Uint8Array([0xff, 0xe2, 0x00, 0x06, 0x00, 0xff, 0xd9, 0x00]);
+  const truncated = new ArrayBuffer(original.length + appSegment.length - 4);
+  const bytes = new Uint8Array(truncated);
+  bytes.set(original.subarray(0, 2));
+  bytes.set(appSegment, 2);
+  bytes.set(original.subarray(2, original.length - 4), 2 + appSegment.length);
+  return truncated;
 }
 
 async function matchesFixture(path: string, expected: ArrayBuffer): Promise<boolean> {
@@ -88,8 +104,55 @@ export default function abilityTest(): void {
       expect(batch[0].sourcePath).assertEqual(source);
     });
 
+    it('rejectsTruncatedJpegWithReadableDimensionsInBothEntryPoints', 0, async () => {
+      const original = await createFixture('image/jpeg');
+      const truncated = truncateJpeg(original);
+      const imageSource = image.createImageSource(truncated);
+      try {
+        const info = await imageSource.getImageInfo();
+        expect(info.size.width).assertEqual(2);
+        expect(info.size.height).assertEqual(2);
+      } finally {
+        await imageSource.release();
+      }
+
+      const source = `${directory}/truncated.jpg`;
+      const existing = `${directory}/existing.jpg`;
+      await writeFixture(source, truncated);
+      await writeFixture(existing, original);
+      const quick = await Luban.compress(source, `${directory}/quick.jpg`);
+      const batch = await Luban.with(source).setTargetDir(directory).onRename(() => 'batch.jpg').getResults();
+      const overwrite = await Luban.compress(source, existing);
+
+      expect(quick.success).assertFalse();
+      expect(batch[0].success).assertFalse();
+      expect(batch[0].sourcePath).assertEqual(source);
+      expect(LubanUtils.fileExists(`${directory}/quick.jpg`)).assertFalse();
+      expect(LubanUtils.fileExists(`${directory}/batch.jpg`)).assertFalse();
+      expect(overwrite.success).assertFalse();
+      expect(await matchesFixture(existing, original)).assertTrue();
+    });
+
+    it('copiesSmallJpegWithTrailingDataByteForByte', 0, async () => {
+      const jpeg = await createFixture('image/jpeg');
+      const trailer = new Uint8Array([0x00, 0x00, 0x00, 0x0c, 0x66, 0x74, 0x79, 0x70]);
+      const withTrailer = new ArrayBuffer(jpeg.byteLength + trailer.byteLength);
+      const bytes = new Uint8Array(withTrailer);
+      bytes.set(new Uint8Array(jpeg));
+      bytes.set(trailer, jpeg.byteLength);
+
+      const source = `${directory}/with-trailer.jpg`;
+      const output = `${directory}/copied.jpg`;
+      await writeFixture(source, withTrailer);
+      const result = await Luban.compress(source, output, { ignoreBy: 0 });
+
+      expect(result.success).assertTrue();
+      expect(result.compressedSize).assertEqual(withTrailer.byteLength);
+      expect(await matchesFixture(output, withTrailer)).assertTrue();
+    });
+
     it('keepsTheActualSuffixAndReplacesTheEntireTarget', 0, async () => {
-      const png = await createPng();
+      const png = await createFixture('image/png');
       const source = `${directory}/asset`;
       const outputDir = `${directory}/v1.0`;
       await fileIo.mkdir(outputDir);
@@ -107,7 +170,7 @@ export default function abilityTest(): void {
     });
 
     it('protectsTheSourceAndRejectsDuplicateBatchOutputs', 0, async () => {
-      const png = await createPng();
+      const png = await createFixture('image/png');
       const first = `${directory}/first.png`;
       const second = `${directory}/second.png`;
       await writeFixture(first, png);
@@ -125,8 +188,8 @@ export default function abilityTest(): void {
     });
 
     it('keepsOtherSourceFilesIntactWhenBatchNamesOverlap', 0, async () => {
-      const firstPng = await createPng();
-      const secondPng = await createPng(32);
+      const firstPng = await createFixture('image/png');
+      const secondPng = await createFixture('image/png', 32);
       const first = `${directory}/first.png`;
       const second = `${directory}/second.png`;
       const secondUri = fileUri.getUriFromPath(second);
@@ -147,7 +210,7 @@ export default function abilityTest(): void {
 
     it('reportsSuccessCallbackErrorsAndContinuesNotifying', 0, async () => {
       const source = `${directory}/source.png`;
-      await writeFixture(source, await createPng());
+      await writeFixture(source, await createFixture('image/png'));
       let successes = 0;
       let nextName = 0;
       const failures: string[] = [];

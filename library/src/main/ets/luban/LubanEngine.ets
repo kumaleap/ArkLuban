@@ -76,9 +76,9 @@ export class LubanEngine {
         }
       }
 
-      const extension = compressedData === undefined
-        ? LubanUtils.getExtensionByMime(input.mimeType, LubanUtils.getFileExtension(sourcePath) || 'img')
-        : LubanUtils.getExtensionByMime(format);
+      const sourceExtension = LubanUtils.getExtensionByMime(
+        input.mimeType, LubanUtils.getFileExtension(sourcePath) || 'img');
+      const extension = compressedData === undefined ? sourceExtension : LubanUtils.getExtensionByMime(format);
       const filePath = LubanEngine.resolveTargetPath(targetPath, extension);
       if (filePath !== targetPath) {
         await LubanOutput.statTargetFile(targetPath);
@@ -87,7 +87,8 @@ export class LubanEngine {
         fd: input.file.fd,
         size: input.stat.size,
         inode: originalInode ?? input.stat.ino,
-        isUri: sourceIsUri && tempPath === undefined
+        isUri: sourceIsUri && tempPath === undefined,
+        isJpeg: sourceExtension === 'jpg' || sourceExtension === 'jpeg'
       };
       const compressedSize = await LubanOutput.save(filePath, outputSource, compressedData, batch);
       return {
