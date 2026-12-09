@@ -6,7 +6,7 @@ import { LogUtil } from './LogUtil';
 import { CompressionCalculator } from './CompressionCalculator';
 import { Compressor } from './Compressor';
 import { ImageLoader } from './ImageLoader';
-import { LubanBatchOutputs, LubanOutput, OutputSource } from './LubanOutput';
+import { EncodedOutput, LubanBatchOutputs, LubanOutput, OutputSource } from './LubanOutput';
 
 interface CompressionInput {
   file: fileIo.File;
@@ -60,25 +60,35 @@ export class LubanEngine {
         }
       }
 
-      let compressedData: ArrayBuffer | undefined;
+      let encoded: EncodedOutput | undefined;
       const format = LubanEngine.getCompressFormat(sourcePath, focusAlpha, input.mimeType);
-      if (input.pixelMap !== undefined) {
+      const pixelMap = input.pixelMap;
+      if (pixelMap !== undefined && format === CompressFormat.PNG && Compressor.shouldPackPngToFile(pixelMap)) {
+        const decodedInput = input;
+        encoded = async (fd: number): Promise<void> => {
+          try {
+            await Compressor.packPngToFile(pixelMap, fd, quality);
+          } finally {
+            await LubanEngine.releasePixelMap(decodedInput);
+          }
+        };
+      } else if (pixelMap !== undefined) {
         try {
-          const data = await Compressor.compress(input.pixelMap, format, input.target, quality);
+          const data = await Compressor.compress(pixelMap, format, input.target, quality);
           if (data.byteLength === 0) {
             throw new Error('图片编码未生成数据');
           }
           if (data.byteLength < input.stat.size) {
-            compressedData = data;
+            encoded = data;
           }
         } finally {
-          await LubanEngine.releasePixelMap(input.pixelMap);
+          await LubanEngine.releasePixelMap(input);
         }
       }
 
       const sourceExtension = LubanUtils.getExtensionByMime(
         input.mimeType, LubanUtils.getFileExtension(sourcePath) || 'img');
-      const extension = compressedData === undefined ? sourceExtension : LubanUtils.getExtensionByMime(format);
+      const extension = encoded === undefined ? sourceExtension : LubanUtils.getExtensionByMime(format);
       const filePath = LubanEngine.resolveTargetPath(targetPath, extension);
       if (filePath !== targetPath) {
         await LubanOutput.statTargetFile(targetPath);
@@ -90,7 +100,7 @@ export class LubanEngine {
         isUri: sourceIsUri && tempPath === undefined,
         isJpeg: sourceExtension === 'jpg' || sourceExtension === 'jpeg'
       };
-      const compressedSize = await LubanOutput.save(filePath, outputSource, compressedData, batch);
+      const compressedSize = await LubanOutput.save(filePath, outputSource, encoded, batch);
       return {
         success: true,
         sourcePath: sourcePath,
@@ -104,6 +114,7 @@ export class LubanEngine {
       return { success: false, sourcePath: sourcePath, error: failure };
     } finally {
       if (input !== undefined) {
+        await LubanEngine.releasePixelMap(input);
         await LubanEngine.closeInput(input.file, input.source);
       }
       if (tempPath !== undefined) {
@@ -164,7 +175,12 @@ export class LubanEngine {
     }
   }
 
-  private static async releasePixelMap(pixelMap: image.PixelMap): Promise<void> {
+  private static async releasePixelMap(input: CompressionInput): Promise<void> {
+    const pixelMap = input.pixelMap;
+    if (pixelMap === undefined) {
+      return;
+    }
+    input.pixelMap = undefined;
     try {
       await pixelMap.release();
     } catch (error) {

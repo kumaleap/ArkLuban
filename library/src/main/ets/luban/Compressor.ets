@@ -13,6 +13,20 @@ export class Compressor {
   private static readonly DEFAULT_PNG_BUFFER_BYTES: number = 25 * 1024 * 1024;
   private static readonly MAX_PACKING_BUFFER_BYTES: number = 0xFFFFFFFF;
 
+  static shouldPackPngToFile(pixelMap: image.PixelMap): boolean {
+    return Compressor.getPngBufferBound(pixelMap) > Compressor.DEFAULT_PNG_BUFFER_BYTES;
+  }
+
+  static async packPngToFile(pixelMap: image.PixelMap, fd: number, fixedQuality?: number): Promise<void> {
+    const options: image.PackingOption = {
+      format: CompressFormat.PNG,
+      quality: fixedQuality === undefined ? Compressor.HIGH_QUALITY : Compressor.normalizeQuality(fixedQuality)
+    };
+    await Compressor.withPacker<void>((packer: image.ImagePacker): Promise<void> => {
+      return packer.packToFile(pixelMap, fd, options);
+    });
+  }
+
   static async compress(
     pixelMap: image.PixelMap,
     format: string,
@@ -62,8 +76,7 @@ export class Compressor {
   }
 
   private static async packWithQuality(pixelMap: image.PixelMap, format: string, quality: number): Promise<ArrayBuffer> {
-    const imagePackerApi = image.createImagePacker();
-    try {
+    return await Compressor.withPacker<ArrayBuffer>((packer: image.ImagePacker): Promise<ArrayBuffer> => {
       const packOpts: image.PackingOption = {
         format: format,
         quality: quality
@@ -78,13 +91,20 @@ export class Compressor {
         }
       }
       // 使用 API 12 支持的编码接口。
-      return await imagePackerApi.packing(pixelMap, packOpts);
+      return packer.packing(pixelMap, packOpts);
+    });
+  }
+
+  private static async withPacker<T>(encode: (packer: image.ImagePacker) => Promise<T>): Promise<T> {
+    const packer = image.createImagePacker();
+    try {
+      return await encode(packer);
     } catch (error) {
       const message = typeof error === 'string' ? error : (error as Error).message;
       throw new Error(`图片编码失败: ${message}`);
     } finally {
       try {
-        await imagePackerApi.release();
+        await packer.release();
       } catch (releaseError) {
         LogUtil.warn(Compressor.TAG, `释放 ImagePacker 失败: ${(releaseError as Error).message}`);
       }

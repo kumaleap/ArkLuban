@@ -1,5 +1,6 @@
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
+import { util } from '@kit.ArkTS';
 import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { afterEach, beforeEach, describe, expect, it } from '@ohos/hypium';
 import { Luban, LubanUtils } from '../../../../Index';
@@ -70,6 +71,65 @@ async function matchesFixture(path: string, expected: ArrayBuffer): Promise<bool
       }
     }
     return true;
+  } finally {
+    await fileIo.close(file);
+  }
+}
+
+function largeIndexedPng(): ArrayBuffer {
+  // 1440 × 4608 indexed PNG with one black palette entry and tRNS alpha 128.
+  // The all-zero scanlines compress to 916 bytes while decoded RGBA exceeds 25 MiB.
+  const encoded = 'iVBORw0KGgoAAAANSUhEUgAABaAAABIAAQMAAAApC8UlAAAAA1BMVEUAAACnej3aAAAAAXRSTlOArV5bRgAAA' +
+    'z9JREFUeNrtwQENAAAAwqD3T20ON6' +
+    'A'.repeat(1078) + 'vg26tAABwU2l/AAAAABJRU5ErkJggg==';
+  const decoded = new util.Base64Helper().decodeSync(encoded);
+  const fixture = new ArrayBuffer(decoded.length);
+  new Uint8Array(fixture).set(decoded);
+  return fixture;
+}
+
+function padPngWithAncillaryChunk(png: ArrayBuffer): ArrayBuffer {
+  const padding = 512 * 1024;
+  const iend = png.byteLength - 12;
+  const fixture = new ArrayBuffer(png.byteLength + padding + 12);
+  const raw = new Uint8Array(png);
+  const padded = new Uint8Array(fixture);
+  padded.set(raw.subarray(0, iend));
+  const view = new DataView(fixture);
+  view.setUint32(iend, padding);
+  view.setUint32(iend + 4, 0x6c75426e); // Private ancillary chunk luBn.
+  view.setUint32(iend + 8 + padding, 0xfc1f216f); // CRC of luBn and 512 KiB of zero bytes.
+  padded.set(raw.subarray(iend), iend + padding + 12);
+  return fixture;
+}
+
+async function assertLargePngAlpha(path: string): Promise<void> {
+  const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+  try {
+    const source = image.createImageSource(file.fd);
+    try {
+      const info = await source.getImageInfo();
+      expect(info.mimeType).assertEqual('image/png');
+      expect(info.size.width).assertEqual(1440);
+      expect(info.size.height).assertEqual(4608);
+
+      const sample = await source.createPixelMap({
+        desiredSize: { width: 2, height: 2 },
+        desiredPixelFormat: image.PixelMapFormat.RGBA_8888
+      });
+      try {
+        const bytes = new ArrayBuffer(4);
+        await sample.readPixels({
+          pixels: bytes, offset: 0, stride: 4,
+          region: { x: 0, y: 0, size: { width: 1, height: 1 } }
+        });
+        expect(new Uint8Array(bytes)[3]).assertEqual(128);
+      } finally {
+        await sample.release();
+      }
+    } finally {
+      await source.release();
+    }
   } finally {
     await fileIo.close(file);
   }
@@ -167,6 +227,38 @@ export default function abilityTest(): void {
       expect(result.filePath).assertEqual(`${outputDir}/out.png`);
       expect(result.compressedSize).assertEqual(png.byteLength);
       expect((await fileIo.stat(`${outputDir}/out.png`)).size).assertEqual(png.byteLength);
+    });
+
+    it('preservesAlphaInLargePngEncodingAndCopiesOriginalIfCandidateGrows', 0, async () => {
+      const compact = largeIndexedPng();
+      const padded = padPngWithAncillaryChunk(compact);
+      const compactPath = `${directory}/compact.png`;
+      const paddedPath = `${directory}/padded.png`;
+      const encodedPath = `${directory}/encoded.png`;
+      const fallbackPath = `${directory}/fallback.png`;
+      await writeFixture(compactPath, compact);
+      await writeFixture(paddedPath, padded);
+
+      const encoded = await Luban.compress(paddedPath, `${directory}/encoded.jpg`, {
+        focusAlpha: true, ignoreBy: 0
+      });
+      expect(encoded.success).assertTrue();
+      expect(encoded.filePath).assertEqual(encodedPath);
+      expect(encoded.originalSize).assertEqual(padded.byteLength);
+      const candidateSize = (await fileIo.stat(encodedPath)).size;
+      expect(encoded.compressedSize).assertEqual(candidateSize);
+      // Same raster and encoder settings, with an input size above and below the candidate size.
+      expect(candidateSize < padded.byteLength && candidateSize > compact.byteLength).assertTrue();
+      await assertLargePngAlpha(encodedPath);
+
+      const fallback = await Luban.with(compactPath).setTargetDir(directory).setFocusAlpha(true)
+        .ignoreBy(0).onRename(() => 'fallback.jpg').getResults();
+      expect(fallback[0].success).assertTrue();
+      expect(fallback[0].filePath).assertEqual(fallbackPath);
+      expect(fallback[0].originalSize).assertEqual(compact.byteLength);
+      expect(fallback[0].compressedSize).assertEqual(compact.byteLength);
+      expect(await matchesFixture(fallbackPath, compact)).assertTrue();
+      expect((await fileIo.listFile(directory)).some((name: string) => name.startsWith('.luban-'))).assertFalse();
     });
 
     it('protectsTheSourceAndRejectsDuplicateBatchOutputs', 0, async () => {

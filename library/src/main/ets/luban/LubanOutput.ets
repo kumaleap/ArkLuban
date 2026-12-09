@@ -13,6 +13,10 @@ export interface OutputSource {
   isJpeg: boolean;
 }
 
+type PngFileEncoder = (fd: number) => Promise<void>;
+
+export type EncodedOutput = ArrayBuffer | PngFileEncoder;
+
 export class LubanBatchOutputs {
   readonly paths: Set<string> = new Set<string>();
   private readonly sources: string[];
@@ -78,6 +82,8 @@ export class LubanBatchOutputs {
 
 export class LubanOutput {
   private static readonly activePaths: Set<string> = new Set<string>();
+  private static readonly PNG_SIGNATURE: number[] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  private static readonly PNG_IEND: number[] = [0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
 
   static async ensureDirectory(directory: string): Promise<void> {
     try {
@@ -93,7 +99,7 @@ export class LubanOutput {
   static async save(
     targetPath: string,
     source: OutputSource,
-    data?: ArrayBuffer,
+    encoded?: EncodedOutput,
     batch?: Set<string> | LubanBatchOutputs
   ): Promise<number> {
     const lastSlash = targetPath.lastIndexOf('/');
@@ -116,28 +122,7 @@ export class LubanOutput {
       stagingDir = await fileIo.mkdtemp(`${prefix}.luban-XXXXXX`);
       const stagedPath = `${stagingDir}/output`;
 
-      if (data === undefined) {
-        fileIo.lseek(source.fd, 0, fileIo.WhenceType.SEEK_SET);
-        if (source.isJpeg) {
-          const validator = new JpegCopyValidator();
-          await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => {
-            return copyContents(source.fd, fd, (bytes: Uint8Array): void => validator.consume(bytes), source.size);
-          });
-          validator.finish();
-        } else if (source.isUri) {
-          await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => copyContents(source.fd, fd));
-        } else {
-          await fileIo.copyFile(source.fd, stagedPath);
-        }
-      } else {
-        await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => writeAll(fd, data));
-      }
-
-      const size = (await fileIo.stat(stagedPath)).size;
-      if (size !== (data?.byteLength ?? source.size)) {
-        throw new Error(`压缩输出写入不完整: ${targetPath}`);
-      }
-
+      const size = await LubanOutput.stageOutput(stagedPath, source, targetPath, encoded);
       await LubanOutput.checkTarget(targetPath, source.inode, batchOutputs);
       await fileIo.rename(stagedPath, targetPath);
       saved = true;
@@ -164,6 +149,79 @@ export class LubanOutput {
           batchPaths?.delete(pathKey);
         }
       }
+    }
+  }
+
+  private static async stageOutput(
+    stagedPath: string,
+    source: OutputSource,
+    targetPath: string,
+    encoded?: EncodedOutput
+  ): Promise<number> {
+    if (typeof encoded === 'function') {
+      let encodedSize = 0;
+      await LubanOutput.writeFile(stagedPath, async (fd: number): Promise<void> => {
+        await encoded(fd);
+        encodedSize = (await fileIo.stat(fd)).size;
+        if (encodedSize <= 0) {
+          throw new Error('图片编码未生成数据');
+        }
+        if (encodedSize < source.size) {
+          await LubanOutput.verifyEncodedPng(fd);
+        }
+      }, fileIo.OpenMode.READ_WRITE);
+      if (encodedSize < source.size) {
+        return encodedSize;
+      }
+      await fileIo.unlink(stagedPath);
+    }
+
+    let expectedSize = source.size;
+    if (encoded instanceof ArrayBuffer) {
+      await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => writeAll(fd, encoded));
+      expectedSize = encoded.byteLength;
+    } else {
+      await LubanOutput.copyOriginal(stagedPath, source);
+    }
+
+    const size = (await fileIo.stat(stagedPath)).size;
+    if (size !== expectedSize) {
+      throw new Error(`压缩输出写入不完整: ${targetPath}`);
+    }
+    return size;
+  }
+
+  private static async verifyEncodedPng(fd: number): Promise<void> {
+    const signature = LubanOutput.PNG_SIGNATURE;
+    const end = LubanOutput.PNG_IEND;
+    const buffer = new ArrayBuffer(end.length);
+    const bytes = new Uint8Array(buffer);
+
+    // Native file encoding can report success despite a truncated flush. Check both edges before publishing.
+    fileIo.lseek(fd, 0, fileIo.WhenceType.SEEK_SET);
+    const signatureSize = await fileIo.read(fd, buffer, { length: signature.length });
+    if (signatureSize !== signature.length || !signature.every((byte: number, index: number) => bytes[index] === byte)) {
+      throw new Error('PNG 编码输出缺少有效文件签名');
+    }
+    fileIo.lseek(fd, -end.length, fileIo.WhenceType.SEEK_END);
+    const endSize = await fileIo.read(fd, buffer);
+    if (endSize !== end.length || !end.every((byte: number, index: number) => bytes[index] === byte)) {
+      throw new Error('PNG 编码输出缺少结束块');
+    }
+  }
+
+  private static async copyOriginal(stagedPath: string, source: OutputSource): Promise<void> {
+    fileIo.lseek(source.fd, 0, fileIo.WhenceType.SEEK_SET);
+    if (source.isJpeg) {
+      const validator = new JpegCopyValidator();
+      await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => {
+        return copyContents(source.fd, fd, (bytes: Uint8Array): void => validator.consume(bytes), source.size);
+      });
+      validator.finish();
+    } else if (source.isUri) {
+      await LubanOutput.writeFile(stagedPath, (fd: number): Promise<void> => copyContents(source.fd, fd));
+    } else {
+      await fileIo.copyFile(source.fd, stagedPath);
     }
   }
 
@@ -196,8 +254,12 @@ export class LubanOutput {
     }
   }
 
-  private static async writeFile(path: string, write: (fd: number) => Promise<void>): Promise<void> {
-    const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE);
+  private static async writeFile(
+    path: string,
+    write: (fd: number) => Promise<void>,
+    access: number = fileIo.OpenMode.WRITE_ONLY
+  ): Promise<void> {
+    const file = await fileIo.open(path, access | fileIo.OpenMode.CREATE);
     let completed = false;
     try {
       await write(file.fd);
