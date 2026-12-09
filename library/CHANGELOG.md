@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.0.2]
+
+- 在包描述和 README 添加迁移提示，引导新项目使用 [@ark/luban](https://ohpm.openharmony.cn/#/cn/detail/@ark%2Fluban)。
+- 沿用 1.0.1 的图片压缩实现和 API。
+
 ## [1.0.1] - 2025-07-09
 - 优化批量压缩
 - 优化filter写法

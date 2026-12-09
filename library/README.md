@@ -1,7 +1,19 @@
 # Luban 图片压缩库 - 鸿蒙版本
 
+## 迁移至 `@ark/luban`
+
+**ArkLuban 的新版本通过 `@ark/luban` 发布。** [打开 OHPM 新包详情页](https://ohpm.openharmony.cn/#/cn/detail/@ark%2Fluban)
+
+在新项目的模块目录执行以下安装命令。
+
+```sh
+ohpm install @ark/luban
+```
+
+现有项目请将模块 `oh-package.json5` 的 `arkluban` 依赖替换为 `@ark/luban`，将 ArkTS 导入路径改为 `@ark/luban`，并重新构建验证。已锁定旧版本的项目可继续使用原有版本。 [新版使用说明](https://github.com/kumaleap/ArkLuban#readme)
+
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-green.svg)](oh-package.json5)
+[![Version](https://img.shields.io/badge/version-1.0.2-green.svg)](oh-package.json5)
 
 基于著名的 [Luban Android 版本](https://github.com/Curzibn/Luban) 实现的鸿蒙 ArkTS 图片压缩库，完美仿照微信朋友圈的图片压缩算法，为鸿蒙生态提供高效的图片压缩解决方案。
 

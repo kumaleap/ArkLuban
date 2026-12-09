@@ -1,9 +1,13 @@
 {
   "name": "arkluban",
-  "version": "1.0.1",
-  "description": "Luban 图片压缩库的鸿蒙版本，仿照微信朋友圈压缩策略",
+  "version": "1.0.2",
+  "description": "ArkLuban 已迁移至 @ark/luban。此版本保留旧接口，迁移链接和安装方式见 README。",
   "main": "Index.ets",
-  "author": "androidzk@163.com",
+  "author": {
+    "name": "kumaleap",
+    "url": "https://github.com/kumaleap",
+    "email": "androidzk@163.com"
+  },
   "license": "Apache-2.0",
   "keywords": [
     "image",
@@ -23,5 +27,6 @@
   "engines": {
     "harmonyos": ">=4.0.0"
   },
-  "dependencies": {}
+  "dependencies": {},
+  "repository": "https://github.com/kumaleap/ArkLuban.git"
 }
